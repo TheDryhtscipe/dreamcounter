@@ -189,9 +189,10 @@ pub struct CreateRun {
     /// prefer_efficient is on, and must be at most proposals_per_task. If
     /// absent, the compared run's, or 0.
     pub prefer_efficient_it0_slots: Option<u32>,
-    /// Whether submission verification skips each task's fuel gate while
-    /// still checking compile, types, and examples (decision D40). If
-    /// absent, the compared run's, or false.
+    /// Whether submission verification skips each task's fuel gate (still
+    /// checking compile, types, and examples) and omits gate size and step
+    /// limits from task descriptions in prompts (decision D40). If absent,
+    /// the compared run's, or false.
     pub skip_gate: Option<bool>,
 }
 
@@ -338,8 +339,8 @@ pub struct RunStatus {
     /// Number of iteration-0 slots per task that receive `## Efficiency`
     /// (decision D40).
     pub prefer_efficient_it0_slots: u32,
-    /// Whether submission verification skips each task's fuel gate
-    /// (decision D40).
+    /// Whether submission verification skips each task's fuel gate and prompts
+    /// omit gate size and step limits (decision D40).
     pub skip_gate: bool,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.

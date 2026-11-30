@@ -431,6 +431,12 @@ impl TaskFamily for Dominance {
         }
     }
 
+    fn description_without_gate(&self) -> &str {
+        self.description()
+            .strip_suffix(limits!())
+            .expect("dominance description ends with limits")
+    }
+
     fn examples(&self) -> Vec<Example> {
         let one = |xs: &[i64], out: i64| Example::new(vec![list(xs)], Value::Int(out));
         match self.0 {
@@ -695,6 +701,10 @@ mod tests {
         );
         for f in all() {
             assert!(f.description().ends_with(text), "{}", f.name());
+            let ungated = f.description_without_gate();
+            assert_eq!(ungated, f.description().strip_suffix(text).unwrap());
+            assert!(!ungated.contains("evaluation steps"), "{ungated}");
+            assert!(!ungated.contains(&GATE_N.to_string()), "{ungated}");
         }
     }
 

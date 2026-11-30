@@ -613,3 +613,73 @@ fn d40_expired_it0_slot_hands_efficiency_section_to_next_batch() {
         p2.prompt
     );
 }
+
+/// Decision D40: when `skip_gate` is true, prompts for gated families
+/// (`dominance`, `chains`) omit the gate size and evaluation step limits
+/// from both `## The task` and `## Programs that solve other tasks`, while
+/// keeping the problem statement and equal-length list invariants.
+#[test]
+fn d40_skip_gate_omits_gate_limits_from_prompt() {
+    let verifier = Verifier::new(&[], dc_tasks::harness::DEFAULT_MAX_MEMORY).unwrap();
+    for (tasks, limit_needle, task_needle, other_needle) in [
+        (
+            ["dominance/weighted-inversions", "dominance/pairs-2d"],
+            "50000000 evaluation steps",
+            "distance j - i",
+            "same length",
+        ),
+        (
+            ["chains/count", "chains/heaviest"],
+            "500000000 evaluation steps",
+            "Both lists have the same length",
+            "The three lists have the same length",
+        ),
+    ] {
+        for skip_gate in [false, true] {
+            let mut cfg = config(2, false, false);
+            cfg.skip_gate = skip_gate;
+            let mut s =
+                RunState::create(cfg, tasks.iter().map(|t| (*t).to_owned()).collect()).unwrap();
+            // Seed a frontier member on the second task so `solved()` also renders its description.
+            s.apply(&crate::state::Event::FrontierSet {
+                task: tasks[1].into(),
+                members: vec![crate::state::FrontierMember {
+                    program: "(lam 0)".into(),
+                    cost: None,
+                }],
+            })
+            .unwrap();
+            let family = crate::verify::task(tasks[0]).unwrap();
+            let p = payload(&s, &verifier, &*family, 0, "tok", 1, 0);
+            assert!(
+                p.prompt.contains("## Programs that solve other tasks"),
+                "solved section should be present for {}: {}",
+                tasks[0],
+                p.prompt
+            );
+            assert!(p.prompt.contains(task_needle), "{}", p.prompt);
+            assert!(p.prompt.contains(other_needle), "{}", p.prompt);
+            if skip_gate {
+                assert!(
+                    !p.prompt.contains("evaluation steps"),
+                    "skip_gate=true must omit step limits for {}: {}",
+                    tasks[0],
+                    p.prompt
+                );
+                assert!(
+                    !p.prompt.contains("8192") && !p.prompt.contains("16384"),
+                    "skip_gate=true must omit gate sizes for {}: {}",
+                    tasks[0],
+                    p.prompt
+                );
+            } else {
+                assert!(
+                    p.prompt.contains(limit_needle),
+                    "skip_gate=false must include step limits for {}: {}",
+                    tasks[0],
+                    p.prompt
+                );
+            }
+        }
+    }
+}

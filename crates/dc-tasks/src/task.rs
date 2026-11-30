@@ -74,6 +74,13 @@ pub trait TaskFamily {
     /// The task in natural language, as shown to the LLM.
     fn description(&self) -> &str;
 
+    /// The task in natural language without any gate size or evaluation-step
+    /// limits, used when a run skips the gate (decision D40). Families without
+    /// a gate use [`TaskFamily::description`].
+    fn description_without_gate(&self) -> &str {
+        self.description()
+    }
+
     /// Example inputs and outputs for the prompt. A candidate must reproduce
     /// all of them before its cost is measured.
     fn examples(&self) -> Vec<Example>;
