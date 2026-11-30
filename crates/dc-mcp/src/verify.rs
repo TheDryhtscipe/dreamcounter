@@ -294,6 +294,17 @@ impl Verifier {
     /// Checks `text` against `family`. A panic in the checks is reported as a
     /// failure of the run stage, so the submission is still kept.
     pub fn check(&mut self, family: &dyn TaskFamily, text: &str) -> Check {
+        self.check_with_gate(family, text, false)
+    }
+
+    /// As [`Verifier::check`], skipping the task's fuel gate when `skip_gate`
+    /// is true (decision D40).
+    pub fn check_with_gate(
+        &mut self,
+        family: &dyn TaskFamily,
+        text: &str,
+        skip_gate: bool,
+    ) -> Check {
         if self.poisoned {
             match Verifier::new(&self.library, self.harness.max_memory) {
                 Ok(fresh) => *self = fresh,
@@ -304,7 +315,9 @@ impl Verifier {
                 }
             }
         }
-        let checked = panic::catch_unwind(AssertUnwindSafe(|| self.check_stages(family, text)));
+        let checked = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.check_stages(family, text, skip_gate)
+        }));
         let poisoned = checked.is_err();
         let check = checked.unwrap_or_else(|payload| {
             let why = payload
@@ -320,7 +333,7 @@ impl Verifier {
         cut(check)
     }
 
-    fn check_stages(&mut self, family: &dyn TaskFamily, text: &str) -> Check {
+    fn check_stages(&mut self, family: &dyn TaskFamily, text: &str, skip_gate: bool) -> Check {
         let program = match self.compile(text) {
             Ok(program) => program,
             Err(error) => return Check::Compile { error },
@@ -350,8 +363,14 @@ impl Verifier {
                 }
             }
         };
-        let checked = check_examples(family, &self.arena, expanded, &self.harness)
-            .and_then(|passed| check_gate(family, &self.arena, &passed, &self.harness));
+        let checked =
+            check_examples(family, &self.arena, expanded, &self.harness).and_then(|passed| {
+                if skip_gate {
+                    Ok(None)
+                } else {
+                    check_gate(family, &self.arena, &passed, &self.harness)
+                }
+            });
         match checked {
             Ok(_) => Check::Passed { program: stored },
             Err(CheckFailure::Type(e)) => Check::Type {

@@ -66,6 +66,8 @@ fn a_claim_held_by_a_killed_process_does_not_strand_its_submission() {
                 seed_entries: Vec::new(),
                 prefer_efficient: false,
                 prior_pool: std::collections::BTreeMap::new(),
+                prefer_efficient_it0_slots: 0,
+                skip_gate: false,
             },
             vec!["collapse/merge".into()],
         )

@@ -115,13 +115,15 @@ pub struct CreateRun {
     /// the main run of an LLM-only baseline. Either run may learn a
     /// library. If given, tasks, programs_per_batch, lease_seconds,
     /// max_unchecked_per_batch, max_memory_mib, approach_hints,
-    /// show_received, prefer_efficient and prior_pool, when absent, are
+    /// show_received, prefer_efficient, prior_pool,
+    /// prefer_efficient_it0_slots and skip_gate, when absent, are
     /// that run's, and the run is not made unless its seed,
     /// proposals_per_task, frontier_size, tasks (in order),
     /// programs_per_batch, lease_seconds, max_unchecked_per_batch,
-    /// max_memory_mib, approach_hints, show_received, prefer_efficient and
-    /// prior_pool are that run's too, and that run uses this server's
-    /// prelude. The error names each setting that differs.
+    /// max_memory_mib, approach_hints, show_received, prefer_efficient,
+    /// prior_pool, prefer_efficient_it0_slots and skip_gate are that run's
+    /// too, and that run uses this server's prelude. The error names each
+    /// setting that differs.
     /// `dc_run_status` reports the pairing.
     pub compared_with: Option<String>,
     /// Whether each payload names an approach to try, drawn by the run's
@@ -181,6 +183,16 @@ pub struct CreateRun {
     /// non-empty programs of at most 64 KiB each (each is cut at 4000 bytes
     /// in payloads). If absent, the compared run's, or empty.
     pub prior_pool: Option<BTreeMap<String, Vec<String>>>,
+    /// Number of iteration-0 batch slots per task (slots `0..k`) that receive
+    /// the `## Efficiency` section (decision D40). Remaining iteration-0
+    /// batch slots and all later iterations omit it. Cannot be positive when
+    /// prefer_efficient is on, and must be at most proposals_per_task. If
+    /// absent, the compared run's, or 0.
+    pub prefer_efficient_it0_slots: Option<u32>,
+    /// Whether submission verification skips each task's fuel gate while
+    /// still checking compile, types, and examples (decision D40). If
+    /// absent, the compared run's, or false.
+    pub skip_gate: Option<bool>,
 }
 
 /// One entry of `dc_create_run`'s seed_entries.
@@ -323,6 +335,12 @@ pub struct RunStatus {
     /// Fixed per-task pool of earlier programs shown on every batch for
     /// that task (decision D39).
     pub prior_pool: BTreeMap<String, Vec<String>>,
+    /// Number of iteration-0 slots per task that receive `## Efficiency`
+    /// (decision D40).
+    pub prefer_efficient_it0_slots: u32,
+    /// Whether submission verification skips each task's fuel gate
+    /// (decision D40).
+    pub skip_gate: bool,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.
     pub unnamed: u64,
@@ -396,6 +414,8 @@ impl RunStatus {
                 .collect(),
             prefer_efficient: config.prefer_efficient,
             prior_pool: config.prior_pool.clone(),
+            prefer_efficient_it0_slots: config.prefer_efficient_it0_slots,
+            skip_gate: config.skip_gate,
             unnamed: state.names_pending(),
             tasks: state
                 .tasks()
@@ -500,13 +520,23 @@ fn differences(
         config.show_received.to_string(),
         other.show_received.to_string(),
     );
-    // They change the payload (decision D39).
+    // They change the payload (decisions D39 and D40).
     check(
         "prefer_efficient",
         config.prefer_efficient.to_string(),
         other.prefer_efficient.to_string(),
     );
+    check(
+        "prefer_efficient_it0_slots",
+        config.prefer_efficient_it0_slots.to_string(),
+        other.prefer_efficient_it0_slots.to_string(),
+    );
     // It decides which programs pass their checks, and what they cost.
+    check(
+        "skip_gate",
+        config.skip_gate.to_string(),
+        other.skip_gate.to_string(),
+    );
     check(
         "max_memory_mib",
         mib(config.max_memory),
@@ -1357,6 +1387,14 @@ impl DcServer {
                     .prior_pool
                     .or_else(|| other.as_ref().map(|(c, _)| c.prior_pool.clone()))
                     .unwrap_or_default(),
+                prefer_efficient_it0_slots: arg
+                    .prefer_efficient_it0_slots
+                    .or(other.as_ref().map(|(c, _)| c.prefer_efficient_it0_slots))
+                    .unwrap_or(0),
+                skip_gate: arg
+                    .skip_gate
+                    .or(other.as_ref().map(|(c, _)| c.skip_gate))
+                    .unwrap_or(false),
             };
             if let (Some(name), Some((other_config, other_tasks))) = (&compared_with, &other) {
                 let found = differences(&config, &tasks, other_config, other_tasks);
@@ -2287,6 +2325,8 @@ mod tests {
             seed_entries: Vec::new(),
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
+            prefer_efficient_it0_slots: 0,
+            skip_gate: false,
         };
         let tasks = vec!["a".to_owned(), "b".to_owned()];
         // What does not fix the proposals may differ.
@@ -2369,6 +2409,20 @@ mod tests {
             ),
             (
                 RunConfig {
+                    prefer_efficient_it0_slots: 1,
+                    ..base.clone()
+                },
+                "prefer_efficient_it0_slots is 1, not 0",
+            ),
+            (
+                RunConfig {
+                    skip_gate: true,
+                    ..base.clone()
+                },
+                "skip_gate is true, not false",
+            ),
+            (
+                RunConfig {
                     prelude: 8,
                     ..base.clone()
                 },
@@ -2424,6 +2478,8 @@ mod tests {
                     seed_entries: Vec::new(),
                     prefer_efficient: false,
                     prior_pool: std::collections::BTreeMap::new(),
+                    prefer_efficient_it0_slots: 0,
+                    skip_gate: false,
                 },
                 vec!["collapse/merge".into()],
             )
@@ -2517,6 +2573,8 @@ mod tests {
                         seed_entries: Vec::new(),
                         prefer_efficient: false,
                         prior_pool: std::collections::BTreeMap::new(),
+                        prefer_efficient_it0_slots: 0,
+                        skip_gate: false,
                     },
                     vec!["collapse/merge".into()],
                 )

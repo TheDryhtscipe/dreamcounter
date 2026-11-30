@@ -490,6 +490,8 @@ struct Pending {
     library: Library,
     /// The run's [`RunConfig::max_memory`](crate::state::RunConfig::max_memory).
     max_memory: u64,
+    /// The run's [`RunConfig::skip_gate`](crate::state::RunConfig::skip_gate).
+    skip_gate: bool,
 }
 
 /// The submission of `batch` if it waits to be checked, and the library to
@@ -511,6 +513,7 @@ fn pending(state: &RunState, batch: u64, verifiers: &VerifierCache) -> Option<Pe
         library_len: state.library().len(),
         library,
         max_memory,
+        skip_gate: state.config().skip_gate,
     })
 }
 
@@ -532,13 +535,25 @@ fn claim_first(store: &Store, run: &RunId, batches: &[u64]) -> Result<Option<Che
     Ok(None)
 }
 
-/// Checks `programs` for a batch of `task` that asked for `wanted`, with a
-/// clone of `verifier`, so the checks do not add to the kept one.
+#[cfg(test)]
 fn checks(
     verifier: &Verifier,
     task_name: &str,
     wanted: usize,
     programs: &[String],
+) -> Result<Vec<Check>, Refused> {
+    checks_with_gate(verifier, task_name, wanted, programs, false)
+}
+
+/// Checks `programs` for a batch of `task` that asked for `wanted`, with a
+/// clone of `verifier`, so the checks do not add to the kept one. Skips the
+/// task's fuel gate when `skip_gate` is true (decision D40).
+fn checks_with_gate(
+    verifier: &Verifier,
+    task_name: &str,
+    wanted: usize,
+    programs: &[String],
+    skip_gate: bool,
 ) -> Result<Vec<Check>, Refused> {
     let family =
         task(task_name).ok_or_else(|| Refused::State(format!("there is no task {task_name:?}")))?;
@@ -548,7 +563,7 @@ fn checks(
         .enumerate()
         .map(|(i, p)| {
             if i < wanted {
-                verifier.check(&*family, p)
+                verifier.check_with_gate(&*family, p, skip_gate)
             } else {
                 Check::Extra
             }
@@ -589,7 +604,7 @@ pub fn check_pending(
     verifiers: &VerifierCache,
 ) -> Result<Checks, Refused> {
     check_pending_with(store, run, verifiers, &mut |verifier, p| {
-        checks(verifier, &p.task, p.wanted, &p.programs)
+        checks_with_gate(verifier, &p.task, p.wanted, &p.programs, p.skip_gate)
     })
 }
 
@@ -627,7 +642,7 @@ pub fn check_pending_parallel(
     workers: usize,
 ) -> Result<Checks, Refused> {
     check_pending_parallel_with(store, run, verifiers, workers, &|verifier, p| {
-        checks(verifier, &p.task, p.wanted, &p.programs)
+        checks_with_gate(verifier, &p.task, p.wanted, &p.programs, p.skip_gate)
     })
 }
 
@@ -921,6 +936,8 @@ mod tests {
                     seed_entries: Vec::new(),
                     prefer_efficient: false,
                     prior_pool: std::collections::BTreeMap::new(),
+                    prefer_efficient_it0_slots: 0,
+                    skip_gate: false,
                 },
                 vec![MERGE.into(), CANCEL.into()],
             )
@@ -1109,6 +1126,8 @@ mod tests {
             seed_entries: Vec::new(),
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
+            prefer_efficient_it0_slots: 0,
+            skip_gate: false,
         };
         let tasks = vec![MERGE.to_owned(), CANCEL.to_owned()];
         let created = Event::Created {
@@ -1664,6 +1683,8 @@ mod tests {
             seed_entries: Vec::new(),
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
+            prefer_efficient_it0_slots: 0,
+            skip_gate: false,
         }
     }
 
