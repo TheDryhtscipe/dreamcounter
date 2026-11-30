@@ -191,9 +191,10 @@ pub struct RunConfig {
     /// before the setting has 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prefer_efficient_it0_slots: u32,
-    /// Whether submission verification skips each task's fuel gate while
-    /// still checking compile, types, and examples (decision D40). A run
-    /// made before the setting has it off.
+    /// Whether submission verification skips each task's fuel gate (still
+    /// checking compile, types, and examples) and omits gate size and step
+    /// limits from task descriptions in prompts (decision D40). A run made
+    /// before the setting has it off.
     #[serde(default)]
     pub skip_gate: bool,
 }

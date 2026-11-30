@@ -398,6 +398,33 @@ impl TaskFamily for Chains {
         }
     }
 
+    fn description_without_gate(&self) -> &str {
+        match self.0 {
+            Variant::Count => concat!(
+                chain!(),
+                "Count the chains, and return the count mod 1000003. \
+                 Both lists have the same length."
+            ),
+            Variant::Longest => concat!(
+                chain!(),
+                "Return the number of positions in the longest chain, or 0 if \
+                 the lists are empty. Both lists have the same length."
+            ),
+            Variant::Heaviest => concat!(
+                chain!(),
+                "The weight of a chain is the sum of ws at its positions. \
+                 Return the largest weight of a chain, or 0 if the lists are \
+                 empty. The three lists have the same length."
+            ),
+            Variant::LongestCount => concat!(
+                chain!(),
+                "Count the chains that have the most positions, and return the \
+                 count mod 1000003, or 0 if the lists are empty. \
+                 Both lists have the same length."
+            ),
+        }
+    }
+
     fn examples(&self) -> Vec<Example> {
         let pairs: [(&[i64], &[i64], &[i64]); 9] = [
             (&[], &[], &[]),
@@ -762,6 +789,17 @@ mod tests {
             };
             assert!(f.description().ends_with(limits), "{}", f.name());
             assert!(f.description().starts_with(chain!()), "{}", f.name());
+            let ungated = f.description_without_gate();
+            let same_len = if f.0 == Variant::Heaviest {
+                " The three lists have the same length."
+            } else {
+                " Both lists have the same length."
+            };
+            let prefix = f.description().strip_suffix(limits).unwrap();
+            assert_eq!(ungated, format!("{prefix}{same_len}"), "{}", f.name());
+            assert!(!ungated.contains("evaluation steps"), "{ungated}");
+            assert!(!ungated.contains(&GATE_N.to_string()), "{ungated}");
+            assert!(!ungated.contains(&(GATE_N - 1).to_string()), "{ungated}");
         }
     }
 

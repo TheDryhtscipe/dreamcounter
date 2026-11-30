@@ -2402,6 +2402,11 @@ fn d40_prefer_efficient_it0_slots_and_skip_gate() {
     let d0 = dom_p
         .call("dc_next_batch", json!({ "worker": "d0" }))
         .unwrap();
+    let d0_prompt = d0["batch"]["prompt"].as_str().unwrap();
+    assert!(
+        !d0_prompt.contains("evaluation steps") && !d0_prompt.contains("8192"),
+        "skip_gate=true prompt must omit gate size and step limits: {d0_prompt}"
+    );
     dom_p
         .call(
             "dc_submit",

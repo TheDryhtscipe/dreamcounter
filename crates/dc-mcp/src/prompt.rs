@@ -20,7 +20,8 @@
 //! iteration 0 for slots below `prefer_efficient_it0_slots`, it asks the
 //! proposer to prefer lower asymptotic time complexity on large inputs. With
 //! `prior_pool` set for a task, it shows fixed earlier programs for that
-//! task and asks for a different approach.
+//! task and asks for a different approach. With `skip_gate` on, task
+//! descriptions omit gate size and evaluation step limits.
 
 use dc_core::{prim::Prim, sexpr, types::prim_scheme, Arena, LibId};
 use dc_surface::pretty;
@@ -196,13 +197,24 @@ fn shown(v: &dc_eval::Value) -> String {
     }
 }
 
+/// The task's description for this run: without gate size and step limits
+/// when `skip_gate` is set (decision D40).
+fn task_description(family: &dyn TaskFamily, skip_gate: bool) -> &str {
+    if skip_gate {
+        family.description_without_gate()
+    } else {
+        family.description()
+    }
+}
+
 /// The task section: its description, type and examples. A task's gate
 /// (decision D25) is not shown: its answers would let a program pass it
-/// without computing them. The description states its size and fuel.
-fn task(family: &dyn TaskFamily) -> String {
+/// without computing them. The description states its size and fuel unless
+/// `skip_gate` is set (decision D40).
+fn task(family: &dyn TaskFamily, skip_gate: bool) -> String {
     let mut out = format!(
         "## The task\n\n{}\n\n{ENTRY} : {}\n\nExamples:\n",
-        family.description(),
+        task_description(family, skip_gate),
         family.signature()
     );
     for example in family.examples() {
@@ -256,7 +268,7 @@ fn solved(state: &RunState, verifier: &Verifier, this: &str, batch: u64) -> Stri
         }
         out.push_str(&format!(
             "Task: {}\n{ENTRY} : {}\nlet {ENTRY} = {text}\n\n",
-            family.description(),
+            task_description(&*family, state.config().skip_gate),
             family.signature()
         ));
     }
@@ -461,7 +473,7 @@ pub fn payload_in_pieces(
         (prelude(verifier), true),
         (library(state, verifier), true),
         (solved(state, verifier, family.name(), batch), false),
-        (task(family), true),
+        (task(family, state.config().skip_gate), true),
         (efficiency(state, family.name(), now_ms), true),
         (hint(state, family.name(), now_ms), true),
         (prior_pool(state, family.name()), true),
@@ -841,7 +853,7 @@ mod tests {
             prelude(verifier),
             library(state, verifier),
             solved(state, verifier, family.name(), batch),
-            task(family),
+            task(family, state.config().skip_gate),
         ]
         .into_iter()
         .filter(|s| !s.is_empty())
