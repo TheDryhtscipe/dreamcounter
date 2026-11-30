@@ -64,6 +64,8 @@ fn a_claim_held_by_a_killed_process_does_not_strand_its_submission() {
                 refuse_bucketing: false,
                 lambda: dc_driver::Lambda::ZERO,
                 seed_entries: Vec::new(),
+                prefer_efficient: false,
+                prior_pool: std::collections::BTreeMap::new(),
             },
             vec!["collapse/merge".into()],
         )

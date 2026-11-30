@@ -119,6 +119,8 @@ fn build(past: u64) -> (TempDir, Store, RunId) {
                 refuse_bucketing: false,
                 lambda: dc_driver::Lambda::ZERO,
                 seed_entries: Vec::new(),
+                prefer_efficient: false,
+                prior_pool: std::collections::BTreeMap::new(),
             },
             vec![MERGE.to_owned(), CANCEL.to_owned()],
         )

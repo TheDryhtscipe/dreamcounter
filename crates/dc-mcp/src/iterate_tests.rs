@@ -43,6 +43,8 @@ fn config(quota: u32, prelude: u64) -> RunConfig {
         refuse_bucketing: false,
         lambda: dc_driver::Lambda::ZERO,
         seed_entries: Vec::new(),
+        prefer_efficient: false,
+        prior_pool: std::collections::BTreeMap::new(),
     }
 }
 

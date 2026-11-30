@@ -15,6 +15,7 @@
 //! A tool call runs on a thread of its own, so a call that waits for a run's
 //! lock does not hold up other calls or the protocol.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -113,13 +114,14 @@ pub struct CreateRun {
     /// The id of an existing run that this run is compared with, such as
     /// the main run of an LLM-only baseline. Either run may learn a
     /// library. If given, tasks, programs_per_batch, lease_seconds,
-    /// max_unchecked_per_batch, max_memory_mib, approach_hints and
-    /// show_received, when absent, are that run's, and the run is not made
-    /// unless its seed, proposals_per_task, frontier_size, tasks (in order),
+    /// max_unchecked_per_batch, max_memory_mib, approach_hints,
+    /// show_received, prefer_efficient and prior_pool, when absent, are
+    /// that run's, and the run is not made unless its seed,
+    /// proposals_per_task, frontier_size, tasks (in order),
     /// programs_per_batch, lease_seconds, max_unchecked_per_batch,
-    /// max_memory_mib, approach_hints and show_received are that run's too,
-    /// and that run uses this server's prelude. The error names each
-    /// setting that differs.
+    /// max_memory_mib, approach_hints, show_received, prefer_efficient and
+    /// prior_pool are that run's too, and that run uses this server's
+    /// prelude. The error names each setting that differs.
     /// `dc_run_status` reports the pairing.
     pub compared_with: Option<String>,
     /// Whether each payload names an approach to try, drawn by the run's
@@ -168,6 +170,17 @@ pub struct CreateRun {
     /// are not taken from the compared run, and the two runs may differ in
     /// them. If absent, none.
     pub seed_entries: Option<Vec<SeedEntry>>,
+    /// Whether each payload asks the proposer to prefer lower asymptotic
+    /// time complexity on large inputs (decision D39). If absent, the
+    /// compared run's, or false.
+    pub prefer_efficient: Option<bool>,
+    /// Fixed per-task pool of earlier programs shown on every batch for
+    /// that task, asking for a different approach (decision D39, option (c)
+    /// of dreamcounter-aa9a79). Cannot be non-empty when show_received is
+    /// on. Each task in the map must be in the run and have 1 to 4
+    /// non-empty programs of at most 64 KiB each (each is cut at 4000 bytes
+    /// in payloads). If absent, the compared run's, or empty.
+    pub prior_pool: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// One entry of `dc_create_run`'s seed_entries.
@@ -304,6 +317,12 @@ pub struct RunStatus {
     /// The names of the run's seed entries, in order (decision D36). They
     /// are in the library from the end of iteration 0.
     pub seed_entries: Vec<String>,
+    /// Whether each payload asks the proposer to prefer lower asymptotic
+    /// time complexity on large inputs (decision D39).
+    pub prefer_efficient: bool,
+    /// Fixed per-task pool of earlier programs shown on every batch for
+    /// that task (decision D39).
+    pub prior_pool: BTreeMap<String, Vec<String>>,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.
     pub unnamed: u64,
@@ -375,6 +394,8 @@ impl RunStatus {
                 .iter()
                 .filter_map(|e| e.name.clone())
                 .collect(),
+            prefer_efficient: config.prefer_efficient,
+            prior_pool: config.prior_pool.clone(),
             unnamed: state.names_pending(),
             tasks: state
                 .tasks()
@@ -479,12 +500,21 @@ fn differences(
         config.show_received.to_string(),
         other.show_received.to_string(),
     );
+    // They change the payload (decision D39).
+    check(
+        "prefer_efficient",
+        config.prefer_efficient.to_string(),
+        other.prefer_efficient.to_string(),
+    );
     // It decides which programs pass their checks, and what they cost.
     check(
         "max_memory_mib",
         mib(config.max_memory),
         mib(other.max_memory),
     );
+    if config.prior_pool != other.prior_pool {
+        found.push("prior_pool differs".to_owned());
+    }
     if tasks != other_tasks {
         let shown = |t: &[String]| {
             let all = t.join(", ");
@@ -1319,6 +1349,14 @@ impl DcServer {
                 refuse_bucketing,
                 lambda,
                 seed_entries,
+                prefer_efficient: arg
+                    .prefer_efficient
+                    .or(other.as_ref().map(|(c, _)| c.prefer_efficient))
+                    .unwrap_or(false),
+                prior_pool: arg
+                    .prior_pool
+                    .or_else(|| other.as_ref().map(|(c, _)| c.prior_pool.clone()))
+                    .unwrap_or_default(),
             };
             if let (Some(name), Some((other_config, other_tasks))) = (&compared_with, &other) {
                 let found = differences(&config, &tasks, other_config, other_tasks);
@@ -2247,6 +2285,8 @@ mod tests {
             refuse_bucketing: false,
             lambda: dc_driver::Lambda::ZERO,
             seed_entries: Vec::new(),
+            prefer_efficient: false,
+            prior_pool: std::collections::BTreeMap::new(),
         };
         let tasks = vec!["a".to_owned(), "b".to_owned()];
         // What does not fix the proposals may differ.
@@ -2309,11 +2349,23 @@ mod tests {
             (
                 RunConfig {
                     show_received: true,
-                    refuse_bucketing: false,
-                    seed_entries: Vec::new(),
                     ..base.clone()
                 },
                 "show_received is true, not false",
+            ),
+            (
+                RunConfig {
+                    prefer_efficient: true,
+                    ..base.clone()
+                },
+                "prefer_efficient is true, not false",
+            ),
+            (
+                RunConfig {
+                    prior_pool: BTreeMap::from([("a".to_owned(), vec!["p".to_owned()])]),
+                    ..base.clone()
+                },
+                "prior_pool differs",
             ),
             (
                 RunConfig {
@@ -2370,6 +2422,8 @@ mod tests {
                     refuse_bucketing: false,
                     lambda: dc_driver::Lambda::ZERO,
                     seed_entries: Vec::new(),
+                    prefer_efficient: false,
+                    prior_pool: std::collections::BTreeMap::new(),
                 },
                 vec!["collapse/merge".into()],
             )
@@ -2461,6 +2515,8 @@ mod tests {
                         refuse_bucketing: false,
                         lambda: dc_driver::Lambda::ZERO,
                         seed_entries: Vec::new(),
+                        prefer_efficient: false,
+                        prior_pool: std::collections::BTreeMap::new(),
                     },
                     vec!["collapse/merge".into()],
                 )
