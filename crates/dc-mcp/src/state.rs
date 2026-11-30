@@ -78,6 +78,10 @@ pub enum Arm {
     Blind,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// The settings of a run, fixed when it is created.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +184,18 @@ pub struct RunConfig {
     /// it empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prior_pool: BTreeMap<String, Vec<String>>,
+    /// Number of iteration-0 slots per task (slots `0..k`) that receive the
+    /// `## Efficiency` section (decision D40). Remaining iteration-0 slots
+    /// and all later iterations omit it. Mutually exclusive with
+    /// `prefer_efficient` and at most `proposals_per_task`. A run made
+    /// before the setting has 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prefer_efficient_it0_slots: u32,
+    /// Whether submission verification skips each task's fuel gate while
+    /// still checking compile, types, and examples (decision D40). A run
+    /// made before the setting has it off.
+    #[serde(default)]
+    pub skip_gate: bool,
 }
 
 /// Checks the form of seed entries that take the places from `base` on in a
@@ -930,6 +946,9 @@ pub enum Rejected {
     Seed(String),
     /// The run's `prior_pool` setting is invalid, in words (decision D39).
     PriorPool(String),
+    /// The run's `prefer_efficient_it0_slots` setting is invalid, in words
+    /// (decision D40).
+    EfficiencySlots(String),
     /// The iteration number would overflow.
     IterationOverflow,
     /// A `BatchIssued` event does not have the next batch number.
@@ -1027,6 +1046,7 @@ impl fmt::Display for Rejected {
             ),
             Rejected::Seed(why) => f.write_str(why),
             Rejected::PriorPool(why) => f.write_str(why),
+            Rejected::EfficiencySlots(why) => f.write_str(why),
             Rejected::Naming(why) => f.write_str(why),
             Rejected::IterationOverflow => write!(f, "the iteration number would overflow"),
             Rejected::WrongBatchNumber { next, given } => write!(
@@ -1352,6 +1372,17 @@ impl RunState {
             if frontiers.insert(task.clone(), Vec::new()).is_some() {
                 return Err(Rejected::DuplicateTask(task.clone()));
             }
+        }
+        if config.prefer_efficient && config.prefer_efficient_it0_slots > 0 {
+            return Err(Rejected::EfficiencySlots(
+                "prefer_efficient_it0_slots cannot be set while prefer_efficient is on".to_owned(),
+            ));
+        }
+        if config.prefer_efficient_it0_slots > config.proposals_per_task {
+            return Err(Rejected::EfficiencySlots(format!(
+                "prefer_efficient_it0_slots is {}; it must be at most proposals_per_task ({})",
+                config.prefer_efficient_it0_slots, config.proposals_per_task
+            )));
         }
         if config.show_received && !config.prior_pool.is_empty() {
             return Err(Rejected::PriorPool(
@@ -2200,6 +2231,8 @@ mod tests {
             seed_entries: Vec::new(),
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
+            prefer_efficient_it0_slots: 0,
+            skip_gate: false,
         }
     }
 

@@ -2191,3 +2191,251 @@ fn d39_prefer_efficient_and_prior_pool_settings_and_payloads() {
     assert_eq!(st["prefer_efficient"], json!(true));
     assert_eq!(st["prior_pool"], json!({ "collapse/merge": [pool_prog] }));
 }
+
+/// Decision D40: `prefer_efficient_it0_slots` applies `## Efficiency` only to
+/// slots `0..k` of iteration 0, and `skip_gate` lets a naive program that
+/// passes examples (but would fail the gate) pass on a gated family.
+#[test]
+fn d40_prefer_efficient_it0_slots_and_skip_gate() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    let main = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "main",
+                "seed": 19,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "tasks": ["collapse/merge"],
+                "prefer_efficient_it0_slots": 1,
+                "skip_gate": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(main["prefer_efficient_it0_slots"], json!(1));
+    assert_eq!(main["skip_gate"], json!(true));
+
+    // Defaults are 0 and false.
+    let plain = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "plain",
+                "seed": 19,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "tasks": ["collapse/merge"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(plain["prefer_efficient_it0_slots"], json!(0));
+    assert_eq!(plain["skip_gate"], json!(false));
+
+    // Pairing inherits both and rejects mismatches.
+    let err_slots = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-slots",
+                "seed": 19,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "compared_with": "main",
+                "prefer_efficient_it0_slots": 2
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_slots.contains("prefer_efficient_it0_slots"),
+        "{err_slots}"
+    );
+
+    let err_gate = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-gate",
+                "seed": 19,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "compared_with": "main",
+                "skip_gate": false
+            }),
+        )
+        .unwrap_err();
+    assert!(err_gate.contains("skip_gate"), "{err_gate}");
+
+    let paired = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "paired",
+                "seed": 19,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "compared_with": "main"
+            }),
+        )
+        .unwrap();
+    assert_eq!(paired["prefer_efficient_it0_slots"], json!(1));
+    assert_eq!(paired["skip_gate"], json!(true));
+
+    // Validation: mutually exclusive with prefer_efficient, and <= proposals_per_task.
+    let err_both = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-both",
+                "seed": 1,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "tasks": ["collapse/merge"],
+                "prefer_efficient": true,
+                "prefer_efficient_it0_slots": 1
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_both.contains("prefer_efficient_it0_slots") && err_both.contains("prefer_efficient"),
+        "{err_both}"
+    );
+
+    let err_over = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-over",
+                "seed": 1,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "tasks": ["collapse/merge"],
+                "prefer_efficient_it0_slots": 3
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_over.contains("prefer_efficient_it0_slots"),
+        "{err_over}"
+    );
+
+    // Iteration 0: slot 0 gets ## Efficiency, slot 1 does not.
+    let mut proposer = Client::start_proposer(dir.path(), "main");
+    let b0 = proposer
+        .call("dc_next_batch", json!({ "worker": "w0" }))
+        .unwrap();
+    let b1 = proposer
+        .call("dc_next_batch", json!({ "worker": "w1" }))
+        .unwrap();
+    assert!(
+        b0["batch"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("## Efficiency"),
+        "slot 0 in it0 must have ## Efficiency"
+    );
+    assert!(
+        !b1["batch"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("## Efficiency"),
+        "slot 1 in it0 must not have ## Efficiency"
+    );
+    for (w, b) in [("w0", &b0), ("w1", &b1)] {
+        proposer
+            .call(
+                "dc_submit",
+                json!({
+                    "worker": w,
+                    "batch": b["batch"]["batch"],
+                    "token": b["batch"]["token"],
+                    "programs": [solves("collapse/merge")]
+                }),
+            )
+            .unwrap();
+    }
+    wait_for_checks(&mut operator, &mut proposer, "main");
+    operator
+        .call("dc_finish_iteration", json!({ "run": "main" }))
+        .unwrap();
+
+    // Iteration 1: neither slot gets ## Efficiency.
+    let b2 = proposer
+        .call("dc_next_batch", json!({ "worker": "w2" }))
+        .unwrap();
+    assert!(
+        !b2["batch"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("## Efficiency"),
+        "iteration 1 must not have ## Efficiency"
+    );
+
+    // skip_gate: naive dominance program passes examples (passes with skip_gate=true)
+    // while a wrong program still fails check_examples.
+    let naive_dom = format!(
+        "{}\nlet solve xs = weighted_inversions_naive xs\n",
+        dc_tasks::families::dominance::SOURCE
+    );
+    operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "dom-ungated",
+                "seed": 1,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "library_learning": false,
+                "tasks": ["dominance/weighted-inversions"],
+                "skip_gate": true
+            }),
+        )
+        .unwrap();
+    let mut dom_p = Client::start_proposer(dir.path(), "dom-ungated");
+    let d0 = dom_p
+        .call("dc_next_batch", json!({ "worker": "d0" }))
+        .unwrap();
+    dom_p
+        .call(
+            "dc_submit",
+            json!({
+                "worker": "d0",
+                "batch": d0["batch"]["batch"],
+                "token": d0["batch"]["token"],
+                "programs": [naive_dom]
+            }),
+        )
+        .unwrap();
+    let d1 = dom_p
+        .call("dc_next_batch", json!({ "worker": "d1" }))
+        .unwrap();
+    dom_p
+        .call(
+            "dc_submit",
+            json!({
+                "worker": "d1",
+                "batch": d1["batch"]["batch"],
+                "token": d1["batch"]["token"],
+                "programs": ["let solve xs = 0"]
+            }),
+        )
+        .unwrap();
+    wait_for_checks(&mut operator, &mut dom_p, "dom-ungated");
+    let stats = operator
+        .call("dc_proposal_stats", json!({ "run": "dom-ungated" }))
+        .unwrap();
+    let t0 = &stats["iterations"][0]["tasks"][0];
+    assert_eq!(t0["programs"], json!(2));
+    assert_eq!(
+        t0["passed"],
+        json!(1),
+        "naive passes without gate, wrong still fails: {t0}"
+    );
+}

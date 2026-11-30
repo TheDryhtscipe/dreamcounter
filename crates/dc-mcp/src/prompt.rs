@@ -12,11 +12,12 @@
 //! other tasks are frontier members, so they come from earlier submissions
 //! that passed: that is how LILO shows solved tasks.
 //!
-//! Four run settings add to the payload (decisions D32 and D39). With
+//! Five run settings add to the payload (decisions D32, D39, and D40). With
 //! `approach_hints` on, it names an approach to try, drawn by the seed from
 //! [`APPROACH_HINTS`]. With `show_received` on, it shows the programs
 //! already received for its task in this iteration, passed or not, which
-//! can include the proposer's own. With `prefer_efficient` on, it asks the
+//! can include the proposer's own. With `prefer_efficient` on, or in
+//! iteration 0 for slots below `prefer_efficient_it0_slots`, it asks the
 //! proposer to prefer lower asymptotic time complexity on large inputs. With
 //! `prior_pool` set for a task, it shows fixed earlier programs for that
 //! task and asks for a different approach.
@@ -350,9 +351,15 @@ fn cut(text: &str) -> String {
 /// The section asking proposers to prefer asymptotically faster algorithms
 /// on large inputs, for a run with
 /// [`RunConfig::prefer_efficient`](crate::state::RunConfig::prefer_efficient)
-/// on; empty with it off (decision D39).
-fn efficiency(state: &RunState) -> String {
-    if !state.config().prefer_efficient {
+/// on or for iteration-0 slots below
+/// [`RunConfig::prefer_efficient_it0_slots`](crate::state::RunConfig::prefer_efficient_it0_slots);
+/// empty otherwise (decisions D39 and D40).
+fn efficiency(state: &RunState, task: &str, now_ms: u64) -> String {
+    let show = state.config().prefer_efficient
+        || (state.iteration() == 0
+            && state.hint_slot(task, now_ms)
+                < u64::from(state.config().prefer_efficient_it0_slots));
+    if !show {
         return String::new();
     }
     String::from(
@@ -455,7 +462,7 @@ pub fn payload_in_pieces(
         (library(state, verifier), true),
         (solved(state, verifier, family.name(), batch), false),
         (task(family), true),
-        (efficiency(state), true),
+        (efficiency(state, family.name(), now_ms), true),
         (hint(state, family.name(), now_ms), true),
         (prior_pool(state, family.name()), true),
         (received(state, family.name()), false),
@@ -629,6 +636,8 @@ mod tests {
                 seed_entries: Vec::new(),
                 prefer_efficient: false,
                 prior_pool: std::collections::BTreeMap::new(),
+                prefer_efficient_it0_slots: 0,
+                skip_gate: false,
             },
             tasks.iter().map(|t| (*t).to_owned()).collect(),
         )

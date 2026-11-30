@@ -131,6 +131,8 @@ fn run_status_reads_back_and_keeps_its_settings() {
             "chains/count".to_owned(),
             vec!["let solve xs ys = 0".to_owned()],
         )]),
+        prefer_efficient_it0_slots: 0,
+        skip_gate: false,
         unnamed: 0,
         log_counts: sv::LogCounts {
             compression: 1,
@@ -186,6 +188,8 @@ fn run_status_reads_back_and_keeps_its_settings() {
         "seed_entries",
         "prefer_efficient",
         "prior_pool",
+        "prefer_efficient_it0_slots",
+        "skip_gate",
     ] {
         assert!(settings.contains_key(kept), "{kept}");
     }

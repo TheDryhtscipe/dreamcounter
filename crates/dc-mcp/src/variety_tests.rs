@@ -38,6 +38,8 @@ fn config(quota: u32, hints: bool, received: bool) -> RunConfig {
         seed_entries: Vec::new(),
         prefer_efficient: false,
         prior_pool: std::collections::BTreeMap::new(),
+        prefer_efficient_it0_slots: 0,
+        skip_gate: false,
     }
 }
 
@@ -353,16 +355,21 @@ fn a_config_from_before_the_settings_has_them_off() {
     let object = value.as_object_mut().unwrap();
     assert!(object.remove("approach_hints").is_some());
     assert!(object.remove("show_received").is_some());
-    // Older configs omit the D36 and D39 settings; empty collections are
-    // skipped on serialisation and booleans default to false.
+    // Older configs omit the D36, D39, and D40 settings; empty collections
+    // and zero slot counts are skipped on serialisation and booleans default
+    // to false.
     assert!(object.remove("refuse_bucketing").is_some());
     assert!(!object.contains_key("seed_entries"));
     assert!(object.remove("prefer_efficient").is_some());
     assert!(!object.contains_key("prior_pool"));
+    assert!(!object.contains_key("prefer_efficient_it0_slots"));
+    assert!(object.remove("skip_gate").is_some());
     let old: RunConfig = serde_json::from_value(value).unwrap();
     assert!(!old.approach_hints && !old.show_received);
     assert!(!old.refuse_bucketing && old.seed_entries.is_empty());
     assert!(!old.prefer_efficient && old.prior_pool.is_empty());
+    assert_eq!(old.prefer_efficient_it0_slots, 0);
+    assert!(!old.skip_gate);
 }
 
 /// A batch whose lease ended without a submission gives its approach back:
@@ -553,5 +560,56 @@ fn d39_prior_pool_fences_truncates_and_shares_prompt_pieces() {
     assert_eq!(
         pool_stored, 1,
         "prior_pool stored once across both MERGE batches"
+    );
+}
+
+/// Decision D40: when a slot-0 batch's lease expires without a submission,
+/// the next batch reuses slot 0 and still receives `## Efficiency`.
+#[test]
+fn d40_expired_it0_slot_hands_efficiency_section_to_next_batch() {
+    let mut cfg = config(2, false, false);
+    cfg.prefer_efficient_it0_slots = 1;
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let run = RunId::new("r").unwrap();
+    store.create_run(&run, cfg, vec![MERGE.to_owned()]).unwrap();
+    let verifiers = VerifierCache::default();
+    let p0 = next_batch(&store, &run, "w0", 0, &verifiers)
+        .unwrap()
+        .batch
+        .unwrap();
+    let p1 = next_batch(&store, &run, "w1", 0, &verifiers)
+        .unwrap()
+        .batch
+        .unwrap();
+    assert!(p0.prompt.contains("## Efficiency"), "{}", p0.prompt);
+    assert!(!p1.prompt.contains("## Efficiency"), "{}", p1.prompt);
+    // Submit slot 1, let slot 0 expire past lease_ms (1000).
+    let tok1 = store
+        .state(&run)
+        .unwrap()
+        .batch(p1.batch)
+        .unwrap()
+        .token
+        .clone();
+    submit(
+        &store,
+        &run,
+        p1.batch,
+        "w1",
+        &tok1,
+        vec!["let solve xs = xs".to_owned()],
+        None,
+        500,
+    )
+    .unwrap();
+    let p2 = next_batch(&store, &run, "w2", 2000, &verifiers)
+        .unwrap()
+        .batch
+        .unwrap();
+    assert!(
+        p2.prompt.contains("## Efficiency"),
+        "reclaimed slot 0 should receive ## Efficiency: {}",
+        p2.prompt
     );
 }
