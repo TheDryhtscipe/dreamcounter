@@ -169,6 +169,17 @@ pub struct RunConfig {
     /// has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seed_entries: Vec<LibraryEntry>,
+    /// Whether each payload asks the proposer to prefer lower asymptotic
+    /// time complexity on large inputs (decision D39). A run made before
+    /// the setting has it off.
+    #[serde(default)]
+    pub prefer_efficient: bool,
+    /// Fixed per-task pool of earlier programs shown on every batch for that
+    /// task, with an instruction to take a different approach (decision D39,
+    /// option (c) of dreamcounter-aa9a79). A run made before the setting has
+    /// it empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_pool: BTreeMap<String, Vec<String>>,
 }
 
 /// Checks the form of seed entries that take the places from `base` on in a
@@ -917,6 +928,8 @@ pub enum Rejected {
     /// A seed entry of the settings, or a `LibrarySeeded` event, is wrong,
     /// in words.
     Seed(String),
+    /// The run's `prior_pool` setting is invalid, in words (decision D39).
+    PriorPool(String),
     /// The iteration number would overflow.
     IterationOverflow,
     /// A `BatchIssued` event does not have the next batch number.
@@ -1013,6 +1026,7 @@ impl fmt::Display for Rejected {
                  library to change"
             ),
             Rejected::Seed(why) => f.write_str(why),
+            Rejected::PriorPool(why) => f.write_str(why),
             Rejected::Naming(why) => f.write_str(why),
             Rejected::IterationOverflow => write!(f, "the iteration number would overflow"),
             Rejected::WrongBatchNumber { next, given } => write!(
@@ -1337,6 +1351,44 @@ impl RunState {
         for task in &tasks {
             if frontiers.insert(task.clone(), Vec::new()).is_some() {
                 return Err(Rejected::DuplicateTask(task.clone()));
+            }
+        }
+        if config.show_received && !config.prior_pool.is_empty() {
+            return Err(Rejected::PriorPool(
+                "prior_pool cannot be set while show_received is on".to_owned(),
+            ));
+        }
+        for (task, programs) in &config.prior_pool {
+            if !frontiers.contains_key(task) {
+                return Err(Rejected::PriorPool(format!(
+                    "prior_pool names task {task:?}, which is not in the run"
+                )));
+            }
+            if programs.is_empty() {
+                return Err(Rejected::PriorPool(format!(
+                    "prior_pool for task {task:?} must have at least one program"
+                )));
+            }
+            if programs.len() > crate::prompt::MAX_RECEIVED_SHOWN {
+                return Err(Rejected::PriorPool(format!(
+                    "prior_pool for task {task:?} has {} programs; at most {} are allowed",
+                    programs.len(),
+                    crate::prompt::MAX_RECEIVED_SHOWN
+                )));
+            }
+            if programs.iter().any(|p| p.trim().is_empty()) {
+                return Err(Rejected::PriorPool(format!(
+                    "prior_pool for task {task:?} contains an empty program"
+                )));
+            }
+            if programs
+                .iter()
+                .any(|p| p.len() > crate::proposer::MAX_PROGRAM_LEN)
+            {
+                return Err(Rejected::PriorPool(format!(
+                    "prior_pool for task {task:?} has a program over {} bytes",
+                    crate::proposer::MAX_PROGRAM_LEN
+                )));
             }
         }
         Ok(RunState {
@@ -2146,6 +2198,8 @@ mod tests {
             refuse_bucketing: false,
             lambda: dc_driver::Lambda::ZERO,
             seed_entries: Vec::new(),
+            prefer_efficient: false,
+            prior_pool: std::collections::BTreeMap::new(),
         }
     }
 

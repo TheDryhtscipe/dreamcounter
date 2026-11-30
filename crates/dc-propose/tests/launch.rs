@@ -96,6 +96,8 @@ impl Fixture {
             refuse_bucketing: false,
             lambda: Default::default(),
             seed_entries: Vec::new(),
+            prefer_efficient: false,
+            prior_pool: std::collections::BTreeMap::new(),
         };
         store
             .create_run(&run, config, vec!["collapse/merge".into()])

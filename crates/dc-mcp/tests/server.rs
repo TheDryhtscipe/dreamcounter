@@ -1956,3 +1956,238 @@ fn a_compared_run_reports_the_other_runs_iteration() {
         json!({ "run": "main", "iteration": 1 })
     );
 }
+
+/// Decision D39: `prefer_efficient` and `prior_pool` add task-independent
+/// efficiency guidance and fixed earlier programs to payloads, are paired
+/// across `compared_with`, survive restarts, and validate their inputs.
+#[test]
+fn d39_prefer_efficient_and_prior_pool_settings_and_payloads() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    let tasks = ["collapse/merge", "collapse/cancel"];
+    let pool_prog = "let solve xs = xs -- prior baseline";
+    let main = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "main",
+                "seed": 11,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prefer_efficient": true,
+                "prior_pool": {
+                    "collapse/merge": [pool_prog]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(main["prefer_efficient"], json!(true));
+    assert_eq!(main["prior_pool"], json!({ "collapse/merge": [pool_prog] }));
+
+    // A plain run defaults both off / empty.
+    let plain = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "plain",
+                "seed": 11,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks
+            }),
+        )
+        .unwrap();
+    assert_eq!(plain["prefer_efficient"], json!(false));
+    assert_eq!(plain["prior_pool"], json!({}));
+
+    // Pairing inherits both when absent, and rejects mismatches.
+    let err_eff = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-eff",
+                "seed": 11,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "compared_with": "main",
+                "prefer_efficient": false
+            }),
+        )
+        .unwrap_err();
+    assert!(err_eff.contains("prefer_efficient"), "{err_eff}");
+
+    let err_pool = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-pool",
+                "seed": 11,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "compared_with": "main",
+                "prior_pool": {}
+            }),
+        )
+        .unwrap_err();
+    assert!(err_pool.contains("prior_pool"), "{err_pool}");
+
+    let paired = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "paired",
+                "seed": 11,
+                "proposals_per_task": 2,
+                "frontier_size": 2,
+                "compared_with": "main"
+            }),
+        )
+        .unwrap();
+    assert_eq!(paired["prefer_efficient"], json!(true));
+    assert_eq!(
+        paired["prior_pool"],
+        json!({ "collapse/merge": [pool_prog] })
+    );
+
+    // Payloads on `main`: both tasks get ## Efficiency; only collapse/merge
+    // gets ## Earlier programs for this task with the fenced program.
+    let store = Store::open(dir.path()).unwrap();
+    let run_id = RunId::new("main").unwrap();
+    let mut proposer = Client::start_proposer(dir.path(), "main");
+    let mut saw_merge = false;
+    let mut saw_cancel = false;
+    for w in ["w0", "w1"] {
+        let got = proposer
+            .call("dc_next_batch", json!({ "worker": w }))
+            .unwrap();
+        let batch = got["batch"]["batch"].as_u64().unwrap();
+        let prompt = got["batch"]["prompt"].as_str().unwrap();
+        let task = store
+            .read(&run_id, |s| s.batch(batch).unwrap().task.clone())
+            .unwrap();
+        assert!(prompt.contains("## Efficiency"), "{prompt}");
+        if task == "collapse/merge" {
+            saw_merge = true;
+            assert!(
+                prompt.contains("## Earlier programs for this task"),
+                "{prompt}"
+            );
+            assert!(prompt.contains(pool_prog), "{prompt}");
+        } else {
+            saw_cancel = true;
+            assert!(
+                !prompt.contains("## Earlier programs for this task"),
+                "{prompt}"
+            );
+        }
+    }
+    assert!(saw_merge && saw_cancel);
+
+    // Validation failures.
+    let err_both = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-both",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "show_received": true,
+                "prior_pool": { "collapse/merge": [pool_prog] }
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_both.contains("prior_pool") && err_both.contains("show_received"),
+        "{err_both}"
+    );
+
+    let err_task = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-task",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prior_pool": { "sorted-order/distinct": [pool_prog] }
+            }),
+        )
+        .unwrap_err();
+    assert!(err_task.contains("sorted-order/distinct"), "{err_task}");
+
+    let err_many = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-many",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prior_pool": {
+                    "collapse/merge": ["p1", "p2", "p3", "p4", "p5"]
+                }
+            }),
+        )
+        .unwrap_err();
+    assert!(err_many.contains("collapse/merge"), "{err_many}");
+
+    let err_empty = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-empty",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prior_pool": { "collapse/merge": ["   "] }
+            }),
+        )
+        .unwrap_err();
+    assert!(err_empty.contains("empty"), "{err_empty}");
+
+    let err_empty_list = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-empty-list",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prior_pool": { "collapse/merge": [] }
+            }),
+        )
+        .unwrap_err();
+    assert!(err_empty_list.contains("at least one"), "{err_empty_list}");
+
+    let err_huge = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-huge",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "prior_pool": { "collapse/merge": ["x".repeat(64 * 1024 + 1)] }
+            }),
+        )
+        .unwrap_err();
+    assert!(err_huge.contains("65536"), "{err_huge}");
+
+    // Settings survive a server restart.
+    drop(proposer);
+    drop(operator);
+    let mut reopened = Client::start(dir.path());
+    let st = reopened
+        .call("dc_run_status", json!({ "run": "paired" }))
+        .unwrap();
+    assert_eq!(st["prefer_efficient"], json!(true));
+    assert_eq!(st["prior_pool"], json!({ "collapse/merge": [pool_prog] }));
+}

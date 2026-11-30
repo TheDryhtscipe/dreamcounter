@@ -126,6 +126,11 @@ fn run_status_reads_back_and_keeps_its_settings() {
         refuse_bucketing: true,
         lambda: 0.0,
         seed_entries: vec!["bucket_push_index".to_owned()],
+        prefer_efficient: true,
+        prior_pool: BTreeMap::from([(
+            "chains/count".to_owned(),
+            vec!["let solve xs ys = 0".to_owned()],
+        )]),
         unnamed: 0,
         log_counts: sv::LogCounts {
             compression: 1,
@@ -179,6 +184,8 @@ fn run_status_reads_back_and_keeps_its_settings() {
         "show_received",
         "refuse_bucketing",
         "seed_entries",
+        "prefer_efficient",
+        "prior_pool",
     ] {
         assert!(settings.contains_key(kept), "{kept}");
     }

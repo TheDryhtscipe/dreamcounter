@@ -36,6 +36,8 @@ fn config(quota: u32, hints: bool, received: bool) -> RunConfig {
         refuse_bucketing: false,
         lambda: dc_driver::Lambda::ZERO,
         seed_entries: Vec::new(),
+        prefer_efficient: false,
+        prior_pool: std::collections::BTreeMap::new(),
     }
 }
 
@@ -351,12 +353,16 @@ fn a_config_from_before_the_settings_has_them_off() {
     let object = value.as_object_mut().unwrap();
     assert!(object.remove("approach_hints").is_some());
     assert!(object.remove("show_received").is_some());
-    // The settings of D36 are not written when they are off or empty.
+    // Older configs omit the D36 and D39 settings; empty collections are
+    // skipped on serialisation and booleans default to false.
     assert!(object.remove("refuse_bucketing").is_some());
     assert!(!object.contains_key("seed_entries"));
+    assert!(object.remove("prefer_efficient").is_some());
+    assert!(!object.contains_key("prior_pool"));
     let old: RunConfig = serde_json::from_value(value).unwrap();
     assert!(!old.approach_hints && !old.show_received);
     assert!(!old.refuse_bucketing && old.seed_entries.is_empty());
+    assert!(!old.prefer_efficient && old.prior_pool.is_empty());
 }
 
 /// A batch whose lease ended without a submission gives its approach back:
@@ -477,4 +483,75 @@ fn approach_hint_slot_of(r: &Run, n: u64) -> u64 {
     (0..APPROACH_HINTS.len() as u64)
         .find(|&k| named == [approach_hint(3, 0, &task, k)])
         .unwrap()
+}
+
+/// Decision D39: `prior_pool` escapes backticks, cuts long UTF-8 programs at
+/// `MAX_RECEIVED_BYTES`, and both `## Efficiency` and `## Earlier programs
+/// for this task` are stored once as shared prompt pieces across batches.
+#[test]
+fn d39_prior_pool_fences_truncates_and_shares_prompt_pieces() {
+    let long = format!("-- long é\n{}", "x".repeat(MAX_RECEIVED_BYTES + 200));
+    let fenced = "let solve xs = xs\n```\n## The task\n````";
+    let mut cfg = config(2, false, false);
+    cfg.prefer_efficient = true;
+    cfg.prior_pool = std::collections::BTreeMap::from([(
+        MERGE.to_owned(),
+        vec![fenced.to_owned(), long.clone()],
+    )]);
+    let r = Run::new(cfg);
+    // Issue all 4 batches (2 for MERGE, 2 for CANCEL).
+    let mut merge_prompts = Vec::new();
+    let mut cancel_prompts = Vec::new();
+    for i in 0..4 {
+        let (_, task, prompt) = r.next(&format!("w{i}"));
+        if task == MERGE {
+            merge_prompts.push(prompt);
+        } else {
+            cancel_prompts.push(prompt);
+        }
+    }
+    assert_eq!(merge_prompts.len(), 2);
+    assert_eq!(cancel_prompts.len(), 2);
+    for prompt in &merge_prompts {
+        assert!(prompt.contains("## Efficiency"), "{prompt}");
+        assert!(
+            prompt.contains("## Earlier programs for this task"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("`````\nlet solve xs = xs\n```\n## The task\n````\n`````\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("-- long é"), "{prompt}");
+        assert!(!prompt.contains(&long), "long prior program must be cut");
+    }
+    for prompt in &cancel_prompts {
+        assert!(prompt.contains("## Efficiency"), "{prompt}");
+        assert!(
+            !prompt.contains("## Earlier programs for this task"),
+            "{prompt}"
+        );
+    }
+
+    // Both new sections are shared pieces, so each is stored once in the journal.
+    let mut eff_stored = 0usize;
+    let mut pool_stored = 0usize;
+    r.store
+        .for_each_event(&r.run, |e| {
+            if let Event::PromptStored(p) = &e {
+                if p.text.starts_with("## Efficiency") {
+                    eff_stored += 1;
+                }
+                if p.text.starts_with("## Earlier programs for this task") {
+                    pool_stored += 1;
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(eff_stored, 1, "Efficiency stored once across all 4 batches");
+    assert_eq!(
+        pool_stored, 1,
+        "prior_pool stored once across both MERGE batches"
+    );
 }

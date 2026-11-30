@@ -12,11 +12,14 @@
 //! other tasks are frontier members, so they come from earlier submissions
 //! that passed: that is how LILO shows solved tasks.
 //!
-//! Two run settings add to the payload (decision D32). With
+//! Four run settings add to the payload (decisions D32 and D39). With
 //! `approach_hints` on, it names an approach to try, drawn by the seed from
 //! [`APPROACH_HINTS`]. With `show_received` on, it shows the programs
 //! already received for its task in this iteration, passed or not, which
-//! can include the proposer's own.
+//! can include the proposer's own. With `prefer_efficient` on, it asks the
+//! proposer to prefer lower asymptotic time complexity on large inputs. With
+//! `prior_pool` set for a task, it shows fixed earlier programs for that
+//! task and asks for a different approach.
 
 use dc_core::{prim::Prim, sexpr, types::prim_scheme, Arena, LibId};
 use dc_surface::pretty;
@@ -344,6 +347,44 @@ fn cut(text: &str) -> String {
     )
 }
 
+/// The section asking proposers to prefer asymptotically faster algorithms
+/// on large inputs, for a run with
+/// [`RunConfig::prefer_efficient`](crate::state::RunConfig::prefer_efficient)
+/// on; empty with it off (decision D39).
+fn efficiency(state: &RunState) -> String {
+    if !state.config().prefer_efficient {
+        return String::new();
+    }
+    String::from(
+        "## Efficiency\n\nPrefer an algorithm with lower asymptotic time complexity on large \
+         inputs (for example, O(n) or O(n log n) rather than O(n^2)) whenever one exists in dc. \
+         Make sure the program stays correct on every example and edge case.\n",
+    )
+}
+
+/// The section that shows fixed earlier programs for `task` from
+/// [`RunConfig::prior_pool`](crate::state::RunConfig::prior_pool), asking
+/// for a different approach (decision D39); empty when `task` has none.
+fn prior_pool(state: &RunState, task: &str) -> String {
+    let Some(programs) = state.config().prior_pool.get(task) else {
+        return String::new();
+    };
+    if programs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "## Earlier programs for this task\n\nThese programs were written for this task in an \
+         earlier pool. Write programs that take a different approach from each of them.\n\n",
+    );
+    for program in programs {
+        let text = cut(program);
+        let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest.max(2) + 1);
+        out.push_str(&format!("{fence}\n{text}\n{fence}\n\n"));
+    }
+    out
+}
+
 /// The section that shows the programs received for `task` in this
 /// iteration, without results, for a run with
 /// [`RunConfig::show_received`](crate::state::RunConfig::show_received) on;
@@ -414,7 +455,9 @@ pub fn payload_in_pieces(
         (library(state, verifier), true),
         (solved(state, verifier, family.name(), batch), false),
         (task(family), true),
+        (efficiency(state), true),
         (hint(state, family.name(), now_ms), true),
+        (prior_pool(state, family.name()), true),
         (received(state, family.name()), false),
     ];
     let mut pieces = Vec::new();
@@ -584,6 +627,8 @@ mod tests {
                 refuse_bucketing: false,
                 lambda: dc_driver::Lambda::ZERO,
                 seed_entries: Vec::new(),
+                prefer_efficient: false,
+                prior_pool: std::collections::BTreeMap::new(),
             },
             tasks.iter().map(|t| (*t).to_owned()).collect(),
         )

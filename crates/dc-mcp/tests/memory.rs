@@ -129,6 +129,8 @@ fn check_cold_reads(notes: u64, note_bytes: usize) {
         refuse_bucketing: false,
         lambda: dc_driver::Lambda::ZERO,
         seed_entries: Vec::new(),
+        prefer_efficient: false,
+        prior_pool: std::collections::BTreeMap::new(),
     };
     store.create_run(&run, config, vec!["t".into()]).unwrap();
     for i in 0..notes {
