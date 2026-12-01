@@ -683,3 +683,148 @@ fn d40_skip_gate_omits_gate_limits_from_prompt() {
         }
     }
 }
+
+/// Decision D40 (dreamcounter-4e858f): when `skip_gate` is true, efficiency-
+/// guided batches (`prefer_efficient` on, or iteration-0 slots below
+/// `prefer_efficient_it0_slots`) render the full gated task description
+/// alongside `## Efficiency`, while remaining iteration-0 slots, later
+/// iterations without `prefer_efficient`, and `## Programs that solve other
+/// tasks` omit gate limits. Both gated and ungated task pieces are stored
+/// once in `PromptStored`.
+#[test]
+fn d40_skip_gate_keeps_gate_limits_on_efficient_it0_slots() {
+    let tasks = [
+        "dominance/weighted-inversions".to_owned(),
+        "dominance/pairs-2d".to_owned(),
+    ];
+    let mut cfg = config(3, false, false);
+    cfg.skip_gate = true;
+    cfg.prefer_efficient_it0_slots = 2;
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let run = RunId::new("dom").unwrap();
+    store.create_run(&run, cfg, tasks.to_vec()).unwrap();
+    let verifiers = VerifierCache::default();
+
+    // Draw all 6 it0 batches (slots 0, 1, 2 for each of the 2 tasks).
+    let mut per_task: std::collections::BTreeMap<&str, Vec<(bool, bool)>> =
+        std::collections::BTreeMap::new();
+    for i in 0..6 {
+        let p = next_batch(&store, &run, &format!("w{i}"), 0, &verifiers)
+            .unwrap()
+            .batch
+            .unwrap();
+        let name = if p.prompt.contains("distance j - i") {
+            "weighted-inversions"
+        } else {
+            "pairs-2d"
+        };
+        let has_eff = p.prompt.contains("## Efficiency");
+        let has_gate = p.prompt.contains("50000000 evaluation steps") && p.prompt.contains("8192");
+        if !has_gate {
+            assert!(
+                !p.prompt.contains("evaluation steps") && !p.prompt.contains("8192"),
+                "plain slot must omit all gate limits: {}",
+                p.prompt
+            );
+        }
+        per_task.entry(name).or_default().push((has_eff, has_gate));
+    }
+    for name in ["weighted-inversions", "pairs-2d"] {
+        assert_eq!(
+            per_task[name],
+            vec![(true, true), (true, true), (false, false)],
+            "{name}: slots 0..2 gated+eff, slot 2 ungated+plain"
+        );
+    }
+
+    // PromptStored stores 2 tasks x (1 gated + 1 ungated) = 4 task pieces and 1 ## Efficiency.
+    let mut stored_tasks = 0usize;
+    let mut stored_eff = 0usize;
+    store
+        .for_each_event(&run, |ev| {
+            if let crate::state::Event::PromptStored(ps) = &ev {
+                if ps.text.starts_with("## The task") {
+                    stored_tasks += 1;
+                } else if ps.text.starts_with("## Efficiency") {
+                    stored_eff += 1;
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(stored_tasks, 4, "2 tasks x (gated + ungated)");
+    assert_eq!(stored_eff, 1, "## Efficiency stored once");
+
+    // Iteration 1 with a seeded frontier on pairs-2d: both solved() and ## The task omit limits.
+    let verifier = Verifier::new(&[], dc_tasks::harness::DEFAULT_MAX_MEMORY).unwrap();
+    let family = crate::verify::task(&tasks[0]).unwrap();
+    let mut s1 = store.state(&run).unwrap();
+    s1.apply(&crate::state::Event::FrontierSet {
+        task: tasks[1].clone(),
+        members: vec![crate::state::FrontierMember {
+            program: "(lam 0)".into(),
+            cost: None,
+        }],
+    })
+    .unwrap();
+    s1.apply(&crate::state::Event::IterationFinished {
+        iteration: 0,
+        used: 0,
+    })
+    .unwrap();
+    let p_it1 = payload(&s1, &verifier, &*family, 9, "tok", 1, 0);
+    assert!(
+        p_it1.prompt.contains("## Programs that solve other tasks"),
+        "{}",
+        p_it1.prompt
+    );
+    assert!(!p_it1.prompt.contains("## Efficiency"), "{}", p_it1.prompt);
+    assert!(
+        !p_it1.prompt.contains("evaluation steps") && !p_it1.prompt.contains("8192"),
+        "it1 must omit gate limits in both task and solved sections: {}",
+        p_it1.prompt
+    );
+
+    // prefer_efficient=true + skip_gate=true: ## The task keeps gate limits across it0 and it1,
+    // while ## Programs that solve other tasks (solved()) still omits them.
+    let mut cfg_pe = config(2, false, false);
+    cfg_pe.skip_gate = true;
+    cfg_pe.prefer_efficient = true;
+    let mut s_pe = RunState::create(cfg_pe, tasks.to_vec()).unwrap();
+    s_pe.apply(&crate::state::Event::FrontierSet {
+        task: tasks[1].clone(),
+        members: vec![crate::state::FrontierMember {
+            program: "(lam 0)".into(),
+            cost: None,
+        }],
+    })
+    .unwrap();
+    for it in [0u64, 1u64] {
+        if it == 1 {
+            s_pe.apply(&crate::state::Event::IterationFinished {
+                iteration: 0,
+                used: 0,
+            })
+            .unwrap();
+        }
+        let p = payload(&s_pe, &verifier, &*family, 20 + it, "tok", 1, 0);
+        let other_idx = p
+            .prompt
+            .find("## Programs that solve other tasks")
+            .expect("solved section");
+        let task_idx = p.prompt.find("## The task").expect("task section");
+        let other_sec = &p.prompt[other_idx..task_idx];
+        let task_sec = &p.prompt[task_idx..];
+        assert!(
+            !other_sec.contains("evaluation steps") && !other_sec.contains("8192"),
+            "it{it} solved() must omit gate limits: {other_sec}"
+        );
+        assert!(
+            task_sec.contains("50000000 evaluation steps")
+                && task_sec.contains("8192")
+                && task_sec.contains("## Efficiency"),
+            "it{it} prefer_efficient + skip_gate task section must keep gate limits + Efficiency: {task_sec}"
+        );
+    }
+}
