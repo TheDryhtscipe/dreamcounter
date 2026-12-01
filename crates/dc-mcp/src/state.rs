@@ -185,16 +185,19 @@ pub struct RunConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prior_pool: BTreeMap<String, Vec<String>>,
     /// Number of iteration-0 slots per task (slots `0..k`) that receive the
-    /// `## Efficiency` section (decision D40). Remaining iteration-0 slots
-    /// and all later iterations omit it. Mutually exclusive with
+    /// `## Efficiency` section (and keep gated task descriptions when
+    /// `skip_gate` is on; decision D40). Remaining iteration-0 slots and all
+    /// later iterations omit them. Mutually exclusive with
     /// `prefer_efficient` and at most `proposals_per_task`. A run made
     /// before the setting has 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prefer_efficient_it0_slots: u32,
     /// Whether submission verification skips each task's fuel gate (still
     /// checking compile, types, and examples) and omits gate size and step
-    /// limits from task descriptions in prompts (decision D40). A run made
-    /// before the setting has it off.
+    /// limits from task descriptions in prompts except on efficiency-guided
+    /// batches (`prefer_efficient` on, or iteration-0 slots below
+    /// `prefer_efficient_it0_slots`; decision D40). A run made before the
+    /// setting has it off.
     #[serde(default)]
     pub skip_gate: bool,
 }

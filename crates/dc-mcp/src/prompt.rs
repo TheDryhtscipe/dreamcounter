@@ -21,7 +21,9 @@
 //! proposer to prefer lower asymptotic time complexity on large inputs. With
 //! `prior_pool` set for a task, it shows fixed earlier programs for that
 //! task and asks for a different approach. With `skip_gate` on, task
-//! descriptions omit gate size and evaluation step limits.
+//! descriptions omit gate size and evaluation step limits, except on
+//! efficiency-guided batches (`prefer_efficient` or iteration-0 slots below
+//! `prefer_efficient_it0_slots`).
 
 use dc_core::{prim::Prim, sexpr, types::prim_scheme, Arena, LibId};
 use dc_surface::pretty;
@@ -197,10 +199,10 @@ fn shown(v: &dc_eval::Value) -> String {
     }
 }
 
-/// The task's description for this run: without gate size and step limits
-/// when `skip_gate` is set (decision D40).
-fn task_description(family: &dyn TaskFamily, skip_gate: bool) -> &str {
-    if skip_gate {
+/// The task's description for this section: without gate size and step limits
+/// when `omit_gate_limits` is true (decision D40).
+fn task_description(family: &dyn TaskFamily, omit_gate_limits: bool) -> &str {
+    if omit_gate_limits {
         family.description_without_gate()
     } else {
         family.description()
@@ -210,11 +212,11 @@ fn task_description(family: &dyn TaskFamily, skip_gate: bool) -> &str {
 /// The task section: its description, type and examples. A task's gate
 /// (decision D25) is not shown: its answers would let a program pass it
 /// without computing them. The description states its size and fuel unless
-/// `skip_gate` is set (decision D40).
-fn task(family: &dyn TaskFamily, skip_gate: bool) -> String {
+/// `omit_gate_limits` is true (decision D40).
+fn task(family: &dyn TaskFamily, omit_gate_limits: bool) -> String {
     let mut out = format!(
         "## The task\n\n{}\n\n{ENTRY} : {}\n\nExamples:\n",
-        task_description(family, skip_gate),
+        task_description(family, omit_gate_limits),
         family.signature()
     );
     for example in family.examples() {
@@ -360,17 +362,18 @@ fn cut(text: &str) -> String {
     )
 }
 
-/// The section asking proposers to prefer asymptotically faster algorithms
-/// on large inputs, for a run with
-/// [`RunConfig::prefer_efficient`](crate::state::RunConfig::prefer_efficient)
-/// on or for iteration-0 slots below
-/// [`RunConfig::prefer_efficient_it0_slots`](crate::state::RunConfig::prefer_efficient_it0_slots);
-/// empty otherwise (decisions D39 and D40).
-fn efficiency(state: &RunState, task: &str, now_ms: u64) -> String {
-    let show = state.config().prefer_efficient
+/// Whether a batch for `task` at `now_ms` receives efficiency guidance
+/// (decisions D39 and D40).
+fn show_efficiency(state: &RunState, task: &str, now_ms: u64) -> bool {
+    state.config().prefer_efficient
         || (state.iteration() == 0
-            && state.hint_slot(task, now_ms)
-                < u64::from(state.config().prefer_efficient_it0_slots));
+            && state.hint_slot(task, now_ms) < u64::from(state.config().prefer_efficient_it0_slots))
+}
+
+/// The section asking proposers to prefer asymptotically faster algorithms
+/// on large inputs, when `show` is true (decisions D39 and D40); empty
+/// otherwise.
+fn efficiency(show: bool) -> String {
     if !show {
         return String::new();
     }
@@ -466,6 +469,8 @@ pub fn payload_in_pieces(
     wanted: u32,
     now_ms: u64,
 ) -> (Payload, Vec<Piece>) {
+    let efficient = show_efficiency(state, family.name(), now_ms);
+    let omit_gate_limits = state.config().skip_gate && !efficient;
     let sections = [
         (instructions(wanted, batch, token), false),
         (GUIDE.to_owned(), true),
@@ -473,8 +478,8 @@ pub fn payload_in_pieces(
         (prelude(verifier), true),
         (library(state, verifier), true),
         (solved(state, verifier, family.name(), batch), false),
-        (task(family, state.config().skip_gate), true),
-        (efficiency(state, family.name(), now_ms), true),
+        (task(family, omit_gate_limits), true),
+        (efficiency(efficient), true),
         (hint(state, family.name(), now_ms), true),
         (prior_pool(state, family.name()), true),
         (received(state, family.name()), false),

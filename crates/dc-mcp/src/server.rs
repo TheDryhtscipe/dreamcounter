@@ -184,15 +184,18 @@ pub struct CreateRun {
     /// in payloads). If absent, the compared run's, or empty.
     pub prior_pool: Option<BTreeMap<String, Vec<String>>>,
     /// Number of iteration-0 batch slots per task (slots `0..k`) that receive
-    /// the `## Efficiency` section (decision D40). Remaining iteration-0
-    /// batch slots and all later iterations omit it. Cannot be positive when
+    /// the `## Efficiency` section (and keep gated task descriptions when
+    /// `skip_gate` is on; decision D40). Remaining iteration-0 batch slots
+    /// and all later iterations omit them. Cannot be positive when
     /// prefer_efficient is on, and must be at most proposals_per_task. If
     /// absent, the compared run's, or 0.
     pub prefer_efficient_it0_slots: Option<u32>,
     /// Whether submission verification skips each task's fuel gate (still
     /// checking compile, types, and examples) and omits gate size and step
-    /// limits from task descriptions in prompts (decision D40). If absent,
-    /// the compared run's, or false.
+    /// limits from task descriptions except on efficiency-guided batches
+    /// (`prefer_efficient` on, or iteration-0 slots below
+    /// `prefer_efficient_it0_slots`; decision D40). If absent, the compared
+    /// run's, or false.
     pub skip_gate: Option<bool>,
 }
 
@@ -337,10 +340,11 @@ pub struct RunStatus {
     /// that task (decision D39).
     pub prior_pool: BTreeMap<String, Vec<String>>,
     /// Number of iteration-0 slots per task that receive `## Efficiency`
-    /// (decision D40).
+    /// (and keep gated task descriptions when `skip_gate` is on; decision D40).
     pub prefer_efficient_it0_slots: u32,
     /// Whether submission verification skips each task's fuel gate and prompts
-    /// omit gate size and step limits (decision D40).
+    /// omit gate size and step limits on non-efficiency-guided batches
+    /// (decision D40).
     pub skip_gate: bool,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.
