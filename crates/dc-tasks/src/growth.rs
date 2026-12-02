@@ -13,8 +13,9 @@
 //!   `γ ∈ {0, 1, 2}` and `α` continuous, choosing the `γ` with the smallest
 //!   residual sum of squares.
 //! * [`ClassSelect`] (estimator C): `steps ≈ c · (f(n) + r · g(n))` for `f`
-//!   one of the [`GrowthClass`]es `1, log n, n, n log n, n², n³, 2ⁿ` and `g`
-//!   its lower-order term, naming a class only when exactly one fits within
+//!   one of the [`GrowthClass`]es `1, log n, n, n log n, n log² n, n², n³, 2ⁿ`
+//!   and `g` its lower-order term (or `c₀ + c · f(n)` for a non-negative
+//!   constant setup cost), naming a class only when exactly one fits within
 //!   a tolerance and the spread between seeds cannot bring another within
 //!   reach. It refuses rather than guess.
 //!
@@ -42,13 +43,30 @@
 //!
 //! Each class `f` has a lower-order term `g`
 //! ([`GrowthClass::lower_order_term`]): `1` for `log n` and `n`, `n` for
-//! `n log n`, `n²` and `2ⁿ`, and `n²` for `n³`. The class `1` has none. C
+//! `n log n`, `n²` and `2ⁿ`, `n log n` for `n log² n`, and `n²` for `n³`.
+//! The class `1` has none. C
 //! fits `c · (f(n) + r · g(n))` in the Chebyshev (minimax) sense: with
 //! `d_i = ln steps_i − ln(f(n_i) + r · g(n_i))` over the window, `ln c` is
 //! the midpoint of the `d_i`, and `r` is chosen to make their range as small
 //! as possible. The class's *misfit* is half that range, so every median
 //! step count is within a factor `e^misfit` of the model. The bisection that
 //! finds `r` is exact up to rounding (see `minimax_r`).
+//!
+//! For the polynomial and polylog classes (`n` through `n³`), C also fits a
+//! second two-term model with a non-negative constant setup cost,
+//! `c₀ + c · f(n)`, keeping whichever of the two models has the smaller
+//! misfit (the standard lower-order model on ties). The setup cost is
+//! bounded at the largest size in the window by
+//! [`ClassSelect::constant_offset_ratio`] (`κ`, default 1):
+//! `0 ≤ c₀ ≤ κ · c · f(n_max)`, so at least `1 / (1 + κ)` (half by default)
+//! of the steps at `n_max` come from `f(n_max)` and a constant series cannot
+//! be shadowed by a growing class. `1`, `log n`, and `2ⁿ` do not use the
+//! constant-setup model (`2ⁿ` grows so fast on doubling sweeps that
+//! `c₀ + c · 2ⁿ` collapses to a one-point step function at `n_max`). This
+//! covers programs that allocate a fixed-capacity array sized to a task's
+//! stated maximum input length. Both submodels have two parameters and
+//! minimise the half-range in `ln` space, so the noise bound below holds
+//! unchanged.
 //!
 //! The term is bounded: `r · g(n)` is at most [`ClassSelect::lower_order_ratio`]
 //! (`ρ`, default 1) times `f(n)`, and at least `−½ f(n)`, at every size in
@@ -129,17 +147,29 @@
 //! # What a verdict means
 //!
 //! A named class says that over the window every median step count is
-//! within a factor `e^τ` of `c · (f(n) + r · g(n))`, with a lower-order term
-//! no larger than the main term. On a sweep in seed order the medians are
-//! those of the centred counts. It is a statement about the window, not a
-//! proof of asymptotic growth. Over the default sweep `16..1024`, exact
-//! `n^a` is named `n` for `a` from 0.99 to 1.01, `n²` from 1.99 to 2.01 and
-//! `n³` from 2.99 to 3.01, and never `n log n`: the closest, `n^1.135`, has
-//! misfit 0.019 against it, about twice `τ`. Exact `n · (ln n)^b` is named
-//! `n log n` for `b` from 0.74 to 1.16. These bands are for exact series.
-//! Under seed noise a power near a class is occasionally named that class:
-//! with two to five independent seeds per size and `σ` from 0.01 to 0.02,
-//! `n^1.135` was named `n log n` in up to 12 of 3000 random sweeps.
+//! within a factor `e^τ` of `c · (f(n) + r · g(n))` (with a lower-order term
+//! no larger than the main term) or, for `n` through `n³`, of
+//! `c₀ + c · f(n)` (with `0 ≤ c₀ ≤ κ · c · f(n_max)`). On a sweep in seed
+//! order the medians are those of the centred counts. It is a statement
+//! about the window, not a proof of asymptotic growth. Over the default
+//! sweep `16..1024`, exact `n^a` is named `n` for `a` from 0.99 to 1.01,
+//! `n²` from 1.99 to 2.01 and `n³` from 2.99 to 3.01, and never `n log n`
+//! or `n log² n`: the closest to `n log n` is `n^1.173` (misfit 0.012 via
+//! the constant-setup submodel; `n^1.135` has misfit 0.019 via the
+//! lower-order submodel), and the closest to `n log² n` is `n^1.358`
+//! (misfit 0.028). Exact `n · (ln n)^b` is named `n log n` for `b` from
+//! 0.74 to 1.16 and `n log² n` for `b` from 1.74 to 2.16. On shorter
+//! six-size sweeps (`16..512`), exact `n^1.18` falls just inside `τ` of
+//! `c₀ + c · n log n`. On both `16..512` and `16..1024`, a quadratic
+//! series whose linear term dominates `n²` over the window (such as
+//! `c₀ + 1600 n + n²` on `16..512` or `c₀ + 4000 n + n²` on `16..1024`),
+//! or a fractional power with a constant offset (`c₀ + c · n^a`), can fit
+//! `c₀ + c · n log n` or `n log² n` because both are convex in `ln n`.
+//! These bands are for exact series. Under seed noise a power near a class
+//! is occasionally named that class: on `16..1024` with five independent
+//! seeds per size and `σ = 0.01` to `0.02`, `n^1.173` was named `n log n`
+//! in about 5 to 8 % of random sweeps (about 0.4 % for `n^1.135` with
+//! `constant_offset_ratio = 0`).
 //!
 //! The tolerance is below the noise of programs whose step counts vary much
 //! with their inputs. Insertion sort's seeds vary by about 12 % in steps,
@@ -772,6 +802,8 @@ pub enum GrowthClass {
     Linear,
     /// `f(n) = n ln n`.
     NLogN,
+    /// `f(n) = n (ln n)²`.
+    NLog2N,
     /// `f(n) = n²`.
     Quadratic,
     /// `f(n) = n³`.
@@ -783,11 +815,12 @@ pub enum GrowthClass {
 impl GrowthClass {
     /// Every class, in order of growth. A class's position here is its index
     /// in [`ClassFit::candidates`].
-    pub const ALL: [GrowthClass; 7] = [
+    pub const ALL: [GrowthClass; 8] = [
         GrowthClass::Constant,
         GrowthClass::Log,
         GrowthClass::Linear,
         GrowthClass::NLogN,
+        GrowthClass::NLog2N,
         GrowthClass::Quadratic,
         GrowthClass::Cubic,
         GrowthClass::Exponential,
@@ -801,6 +834,7 @@ impl GrowthClass {
             GrowthClass::Log => ln_n.ln(),
             GrowthClass::Linear => ln_n,
             GrowthClass::NLogN => ln_n + ln_n.ln(),
+            GrowthClass::NLog2N => ln_n + 2.0 * ln_n.ln(),
             GrowthClass::Quadratic => 2.0 * ln_n,
             GrowthClass::Cubic => 3.0 * ln_n,
             // n ≤ 2^64, so n ln 2 is exact to a few ulps.
@@ -810,8 +844,8 @@ impl GrowthClass {
 
     /// The class's lower-order term `g` in estimator C's model
     /// `c · (f(n) + r · g(n))`: `1` for `log n` and `n`, `n` for `n log n`
-    /// and `n²`, `n²` for `n³`, and `n` for `2ⁿ`. `None` for `1`, which has
-    /// no lower-order term.
+    /// and `n²`, `n log n` for `n log² n`, `n²` for `n³`, and `n` for `2ⁿ`.
+    /// `None` for `1`, which has no lower-order term.
     ///
     /// For `2ⁿ` the term is `n`, not `n³`: a recurrence
     /// `T(n) = 2 T(n − 1) + p(n)` gives `c · 2ⁿ − q(n)` with `q` of the
@@ -823,6 +857,7 @@ impl GrowthClass {
             GrowthClass::NLogN | GrowthClass::Quadratic | GrowthClass::Exponential => {
                 Some(GrowthClass::Linear)
             }
+            GrowthClass::NLog2N => Some(GrowthClass::NLogN),
             GrowthClass::Cubic => Some(GrowthClass::Quadratic),
         }
     }
@@ -835,6 +870,7 @@ impl fmt::Display for GrowthClass {
             GrowthClass::Log => "log n",
             GrowthClass::Linear => "n",
             GrowthClass::NLogN => "n log n",
+            GrowthClass::NLog2N => "n log^2 n",
             GrowthClass::Quadratic => "n^2",
             GrowthClass::Cubic => "n^3",
             GrowthClass::Exponential => "2^n",
@@ -842,8 +878,9 @@ impl fmt::Display for GrowthClass {
     }
 }
 
-/// Estimator C's fit of one class: `steps ≈ c · (f(n) + r · g(n))`, with
-/// `g` the class's [`GrowthClass::lower_order_term`].
+/// Estimator C's fit of one class: either `steps ≈ c · (f(n) + r · g(n))`
+/// with `g` the class's [`GrowthClass::lower_order_term`], or
+/// `steps ≈ c₀ + c · f(n)` with `c₀ = constant_ratio · c · f(n_max)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClassCandidate {
     /// The class.
@@ -851,14 +888,20 @@ pub struct ClassCandidate {
     /// The coefficient `r` of the lower-order term, chosen with `c` to
     /// minimise the misfit. Within `[−min(½, ρ) q, ρ q]`, where `q` is the smallest
     /// `f(n) / g(n)` over the window and `ρ` is
-    /// [`ClassSelect::lower_order_ratio`]. 0 for the class `1`.
+    /// [`ClassSelect::lower_order_ratio`]. 0 for the class `1`, and 0 when
+    /// the constant-setup model ([`ClassCandidate::constant_ratio`]) gave a
+    /// smaller misfit.
     pub r: f64,
-    /// The minimax `ln c`: the midpoint of `ln steps − ln(f(n) + r · g(n))`
+    /// `c₀ / (c · f(n_max))` when the constant-setup model `c₀ + c · f(n)`
+    /// gave a strictly smaller misfit than the lower-order-term model, in
+    /// `[0, constant_offset_ratio]`; `0.0` otherwise.
+    pub constant_ratio: f64,
+    /// The minimax `ln c`: the midpoint of `ln steps − ln(model(n) / c)`
     /// over the window.
     pub ln_c: f64,
-    /// Half the range of `ln steps − ln(f(n) + r · g(n))` over the window:
-    /// every median step count is within a factor `e^misfit` of
-    /// `c · (f(n) + r · g(n))`. In `ln` units, `≥ 0`.
+    /// Half the range of `ln steps − ln(model(n))` over the window:
+    /// every median step count is within a factor `e^misfit` of the fitted
+    /// model. In `ln` units, `≥ 0`.
     pub misfit: f64,
 }
 
@@ -888,7 +931,7 @@ pub struct ClassFit {
     /// The conclusion.
     pub verdict: ClassVerdict,
     /// Every class's fit, in the order of [`GrowthClass::ALL`].
-    pub candidates: [ClassCandidate; 7],
+    pub candidates: [ClassCandidate; 8],
     /// The largest misfit at which a class is named, in `ln` units:
     /// [`ClassSelect::tolerance`].
     pub tolerance: f64,
@@ -965,8 +1008,15 @@ pub struct ClassSelect {
     /// `ρ`: how large the lower-order term may be against the main term,
     /// `r · g(n) ≤ ρ · f(n)` at every size in the window; finite and `≥ 0`.
     /// A negative term is bounded by `min(½, ρ)` times the main term, so the
-    /// model stays positive. 0 fits `c · f(n)` alone.
+    /// model stays positive. 0 fits `c · f(n)` alone (unless
+    /// [`ClassSelect::constant_offset_ratio`] is positive).
     pub lower_order_ratio: f64,
+    /// `κ`: how large a non-negative constant setup cost `c₀` may be in the
+    /// alternative two-term model `c₀ + c · f(n)` for the polynomial and
+    /// polylog classes (`n` through `n³`), measured against the main term at
+    /// the largest size in the window: `0 ≤ c₀ ≤ κ · c · f(n_max)`; finite
+    /// and `≥ 0`. 0 disables the constant-setup model.
+    pub constant_offset_ratio: f64,
     /// How many standard errors of noise the noise margin allows; finite
     /// and `≥ 0`.
     pub noise_z: f64,
@@ -980,6 +1030,7 @@ impl Default for ClassSelect {
             window: Window::All,
             tolerance: 0.01,
             lower_order_ratio: 1.0,
+            constant_offset_ratio: 1.0,
             noise_z: 3.0,
             noise_model: NoiseModel::FromSeeds,
         }
@@ -1004,8 +1055,8 @@ impl ClassSelect {
     /// See [`GrowthError`]. Besides the medians, every seed's step count in
     /// the window must be positive ([`GrowthError::ZeroSteps`]), since the
     /// noise is estimated from their logarithms. [`GrowthError::BadParameter`]
-    /// if `tolerance`, `lower_order_ratio`, `noise_z` or a
-    /// [`NoiseModel::Known`] noise is out of range.
+    /// if `tolerance`, `lower_order_ratio`, `constant_offset_ratio`, `noise_z`
+    /// or a [`NoiseModel::Known`] noise is out of range.
     pub fn fit(&self, sweep: &Sweep) -> Result<ClassFit, GrowthError> {
         let finite_non_negative = |v: f64| v.is_finite() && v >= 0.0;
         if !finite_non_negative(self.tolerance) {
@@ -1014,6 +1065,11 @@ impl ClassSelect {
         if !finite_non_negative(self.lower_order_ratio) {
             return Err(GrowthError::BadParameter {
                 name: "lower_order_ratio",
+            });
+        }
+        if !finite_non_negative(self.constant_offset_ratio) {
+            return Err(GrowthError::BadParameter {
+                name: "constant_offset_ratio",
             });
         }
         if !finite_non_negative(self.noise_z) {
@@ -1042,6 +1098,8 @@ impl ClassSelect {
                 from_seeds,
             ),
         };
+        let n_min = points[0].0;
+        let n_max = points[points.len() - 1].0;
         let candidates = std::array::from_fn(|i| {
             let class = GrowthClass::ALL[i];
             // base_i = ln steps_i − ln f(n_i); h_i = g(n_i) / f(n_i).
@@ -1057,11 +1115,44 @@ impl ClassSelect {
                     .collect(),
                 None => vec![0.0; points.len()],
             };
-            let r = minimax_r(&base, &h, self.lower_order_ratio);
-            let (ln_c, misfit) = midpoint_and_half_range(&two_term_residuals(&base, &h, r));
+            let mut r = minimax_r(&base, &h, self.lower_order_ratio);
+            let mut constant_ratio = 0.0;
+            let (mut ln_c, mut misfit) = midpoint_and_half_range(&two_term_residuals(&base, &h, r));
+            if self.constant_offset_ratio > 0.0
+                && !matches!(
+                    class,
+                    GrowthClass::Constant | GrowthClass::Log | GrowthClass::Exponential
+                )
+            {
+                let top_ln = class.ln_f(n_max);
+                let deltas: Vec<f64> = points
+                    .iter()
+                    .map(|&(n, _)| top_ln - class.ln_f(n))
+                    .collect();
+                // For Linear, lower_order_term is already Constant over
+                // [0, ρ · n_min]; start the constant-setup search strictly
+                // above that range so small linear offsets stay in `r` with
+                // `constant_ratio = 0` even on 1-ULP rounding ties.
+                let w_lo = if class == GrowthClass::Linear {
+                    self.lower_order_ratio * (n_min as f64) / (n_max as f64)
+                } else {
+                    0.0
+                };
+                if w_lo < self.constant_offset_ratio {
+                    let (w, c_ln_c, c_misfit) =
+                        minimax_constant_ratio(&base, &deltas, w_lo, self.constant_offset_ratio);
+                    if c_misfit < misfit && (class != GrowthClass::Linear || w > w_lo) {
+                        r = 0.0;
+                        constant_ratio = w;
+                        ln_c = c_ln_c;
+                        misfit = c_misfit;
+                    }
+                }
+            }
             ClassCandidate {
                 class,
                 r,
+                constant_ratio,
                 ln_c,
                 misfit,
             }
@@ -1093,7 +1184,7 @@ impl ClassSelect {
             .chain(
                 candidates
                     .iter()
-                    .flat_map(|c: &ClassCandidate| [&c.r, &c.ln_c, &c.misfit]),
+                    .flat_map(|c: &ClassCandidate| [&c.r, &c.constant_ratio, &c.ln_c, &c.misfit]),
             )
             .all(|v| v.is_finite());
         if !finite {
@@ -1188,6 +1279,89 @@ fn minimax_r(base: &[f64], h: &[f64], ratio: f64) -> f64 {
     } else {
         hi
     }
+}
+
+/// `ln(1 + w · exp(delta))` without overflow for `w ≥ 0` and `delta ≥ 0`.
+fn ln_1p_scaled_exp(w: f64, delta: f64) -> f64 {
+    if w == 0.0 {
+        return 0.0;
+    }
+    let x = w.ln() + delta;
+    if x > 40.0 {
+        // exp(-40) < 5e-18 < f64::EPSILON / 2, so ln(1 + e^x) == x to f64 precision.
+        x
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// `base_i − ln(1 + w · exp(deltas_i))`: with `base_i = ln steps_i − ln f(n_i)`
+/// and `deltas_i = ln f(n_max) − ln f(n_i)`, the residuals
+/// `ln steps_i − ln(f(n_i) + w · f(n_max))`.
+fn constant_offset_residuals(base: &[f64], deltas: &[f64], w: f64) -> Vec<f64> {
+    base.iter()
+        .zip(deltas)
+        .map(|(&b, &d)| b - ln_1p_scaled_exp(w, d))
+        .collect()
+}
+
+/// The `w` in `[lo, hi]` that minimises the range of
+/// [`constant_offset_residuals`], together with its minimax `(ln_c, misfit)`.
+///
+/// The derivative of `d_i(w) − d_j(w)` with respect to `w` is
+/// `1 / (e^{-Δ_j} + w) − 1 / (e^{-Δ_i} + w)`, which has the sign of
+/// `Δ_j − Δ_i`, so bisection is exact up to rounding just as in [`minimax_r`].
+fn minimax_constant_ratio(
+    base: &[f64],
+    deltas: &[f64],
+    mut lo: f64,
+    mut hi: f64,
+) -> (f64, f64, f64) {
+    let distinct = deltas.iter().any(|&v| v != deltas[0]);
+    if !distinct || lo >= hi {
+        let (ln_c, misfit) = midpoint_and_half_range(&constant_offset_residuals(base, deltas, lo));
+        return (lo, ln_c, misfit);
+    }
+    let gap = |w: f64| {
+        let d = constant_offset_residuals(base, deltas, w);
+        let (mut rising, mut falling) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..d.len() {
+            for j in 0..d.len() {
+                if deltas[j] > deltas[i] {
+                    rising = rising.max(d[i] - d[j]);
+                } else if deltas[j] < deltas[i] {
+                    falling = falling.max(d[i] - d[j]);
+                }
+            }
+        }
+        rising - falling
+    };
+    let w = if gap(lo) >= 0.0 {
+        lo
+    } else if gap(hi) <= 0.0 {
+        hi
+    } else {
+        for _ in 0..2200 {
+            let mid = lo + (hi - lo) / 2.0;
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if gap(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let r_lo = midpoint_and_half_range(&constant_offset_residuals(base, deltas, lo)).1;
+        let r_hi = midpoint_and_half_range(&constant_offset_residuals(base, deltas, hi)).1;
+        if r_lo <= r_hi {
+            lo
+        } else {
+            hi
+        }
+    };
+    let (ln_c, misfit) = midpoint_and_half_range(&constant_offset_residuals(base, deltas, w));
+    (w, ln_c, misfit)
 }
 
 impl GrowthEstimator for ClassSelect {

@@ -17,8 +17,13 @@
 //! collapse and sorted-order families, the quadratic one for subsequence
 //! count, whose naive reference is `2ⁿ`. Each size's fuel is ten times that
 //! reference's steps there, within the harness's cap
-//! ([`HarnessConfig::default`]). These are the plans the corpus tests
-//! measure natural solutions with. A plan is made under the default
+//! ([`HarnessConfig::default`]). For gated families (`chains`, `dominance`),
+//! whose descriptions state a maximum input size, each size's fuel is raised
+//! to at least [`DEFAULT_EXAMPLE_FUEL`] (capped by the plan's maximum
+//! per-size fuel) so fixed-capacity array setups that pass the examples and
+//! gate do not time out at the smallest sweep sizes. Ungated families use the
+//! exact `10 × reference` plans that the corpus tests measure natural
+//! solutions with. A plan is made under the default
 //! harness, memory limit included, whatever the run's memory limit
 //! ([`RunConfig::max_memory`](crate::state::RunConfig::max_memory)), so every
 //! run gives a task's programs the same fuel. The programs themselves run
@@ -73,6 +78,7 @@ use dc_tasks::families::development;
 use dc_tasks::growth::{median_steps, ClassSelect, ClassVerdict, GrowthClass};
 use dc_tasks::harness::{
     check_examples, run_sweep_until, FuelPlan, HarnessConfig, RunFailure, SizeRun,
+    DEFAULT_EXAMPLE_FUEL,
 };
 
 use crate::state::{
@@ -157,8 +163,20 @@ fn make_plan(name: &str) -> Result<FuelPlan, String> {
         .close_definition(&mut arena, reference.entry)
         .map_err(|e| format!("the reference {:?} does not compile: {e}", reference.entry))?;
     let term = prelude.expand(&mut arena, term);
-    FuelPlan::from_reference(&*variant.family, &arena, term, &HarnessConfig::default())
-        .map_err(|e| format!("the reference {:?} fails: {e:?}", reference.entry))
+    let plan = FuelPlan::from_reference(&*variant.family, &arena, term, &HarnessConfig::default())
+        .map_err(|e| format!("the reference {:?} fails: {e:?}", reference.entry))?;
+    // Gated families (chains, dominance) state a maximum input size in their
+    // descriptions, so fast programs often allocate fixed-capacity arrays
+    // whose setup cost passes check_examples (DEFAULT_EXAMPLE_FUEL) and the
+    // gate but exceeds 10 × naive(n) at the smallest sweep sizes. Raise the
+    // floor to DEFAULT_EXAMPLE_FUEL (capped by the plan's largest size) so
+    // small sizes do not time out on constant setup overhead.
+    let plan = if variant.family.gate().is_some() {
+        plan.with_floor(DEFAULT_EXAMPLE_FUEL)
+    } else {
+        plan
+    };
+    Ok(plan)
 }
 
 /// Measures `program`, a stored program of `task_name` (core text with
@@ -322,6 +340,7 @@ fn growth_class(c: CostClass) -> GrowthClass {
         CostClass::Log => GrowthClass::Log,
         CostClass::Linear => GrowthClass::Linear,
         CostClass::NLogN => GrowthClass::NLogN,
+        CostClass::NLog2N => GrowthClass::NLog2N,
         CostClass::Quadratic => GrowthClass::Quadratic,
         CostClass::Cubic => GrowthClass::Cubic,
         CostClass::Exponential => GrowthClass::Exponential,
@@ -334,6 +353,7 @@ fn class(c: GrowthClass) -> CostClass {
         GrowthClass::Log => CostClass::Log,
         GrowthClass::Linear => CostClass::Linear,
         GrowthClass::NLogN => CostClass::NLogN,
+        GrowthClass::NLog2N => CostClass::NLog2N,
         GrowthClass::Quadratic => CostClass::Quadratic,
         GrowthClass::Cubic => CostClass::Cubic,
         GrowthClass::Exponential => CostClass::Exponential,

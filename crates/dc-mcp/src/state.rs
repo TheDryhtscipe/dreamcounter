@@ -451,6 +451,9 @@ pub enum CostClass {
     /// `n log n`.
     #[serde(rename = "n log n")]
     NLogN,
+    /// `n log² n`.
+    #[serde(rename = "n log^2 n")]
+    NLog2N,
     /// `n²`.
     #[serde(rename = "n^2")]
     Quadratic,

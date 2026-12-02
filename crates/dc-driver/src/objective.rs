@@ -12,7 +12,7 @@
 //! # `C(p)`
 //!
 //! * A member whose class estimator C named gets [`class_cost`]: the class's
-//!   position in [`GrowthClass::ALL`], from 0 for `1` to 6 for `2ⁿ`.
+//!   position in [`GrowthClass::ALL`], from 0 for `1` to 7 for `2ⁿ`.
 //! * A member that estimator C refused ([`Growth::Refused`]), or that was not
 //!   measured ([`Growth::NotMeasured`]), gets the largest fitted `C` in its
 //!   task plus 1, so it ranks after every fitted member of its task. If no
@@ -21,8 +21,8 @@
 //!   measured.
 //! * A member with a size that timed out inside estimator C's fit window
 //!   ([`Growth::TimedOut`]) gets [`TIMEOUT_COST`]. That is the smallest whole
-//!   number above every fitted value (at most 6) and every refusal value (at
-//!   most 7), so at equal description length a timed-out member loses to
+//!   number above every fitted value (at most 7) and every refusal value (at
+//!   most 8), so at equal description length a timed-out member loses to
 //!   every other member at every λ > 0. A larger value would change only how
 //!   a timeout trades against description length, which is a weighting
 //!   choice that D4 leaves to P5's λ sweep.
@@ -43,12 +43,12 @@ use dc_tasks::growth::GrowthClass;
 use serde::{Deserialize, Serialize};
 
 /// `C(p)` of a member with a size that timed out inside the fit window. See
-/// the module docs for why it is 8.
-pub const TIMEOUT_COST: u32 = 8;
+/// the module docs for why it is 9.
+pub const TIMEOUT_COST: u32 = 9;
 
 /// `C(p)` of a refused or unmeasured member of a task that has no fitted
 /// member: one past `2ⁿ`.
-pub const NO_FITTED_REFUSAL_COST: u32 = 7;
+pub const NO_FITTED_REFUSAL_COST: u32 = 8;
 
 /// The largest λ accepted: `2⁶⁴`. Above it one step of `C` outweighs any
 /// difference in description length, which is a `u64`, so a larger λ
@@ -137,7 +137,7 @@ pub fn class_cost(class: GrowthClass) -> u32 {
         .iter()
         .position(|&c| c == class)
         .unwrap_or(GrowthClass::ALL.len() - 1);
-    // ALL has seven classes.
+    // ALL has eight classes.
     u32::try_from(position).unwrap_or(u32::MAX)
 }
 

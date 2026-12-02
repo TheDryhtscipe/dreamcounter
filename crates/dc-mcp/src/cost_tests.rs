@@ -533,6 +533,7 @@ fn a_stored_cost_gives_the_growth_the_objective_scores() {
         (CostClass::Log, GrowthClass::Log),
         (CostClass::Linear, GrowthClass::Linear),
         (CostClass::NLogN, GrowthClass::NLogN),
+        (CostClass::NLog2N, GrowthClass::NLog2N),
         (CostClass::Quadratic, GrowthClass::Quadratic),
         (CostClass::Cubic, GrowthClass::Cubic),
         (CostClass::Exponential, GrowthClass::Exponential),
@@ -589,4 +590,102 @@ fn a_correct_program_slower_than_its_fuel_is_timed_out_for_the_objective() {
     ]);
     assert_eq!(costs[0].map(|c| c.c), Some(TIMEOUT_COST));
     assert_eq!(costs[1].map(|c| c.c), Some(2));
+}
+
+#[test]
+fn a_fixed_array_chains_program_gets_a_sub_quadratic_class_and_beats_naive() {
+    use crate::state::Check;
+    use dc_driver::objective::{member_costs, Member};
+    use dc_tasks::families::chains;
+
+    // A real proposer-style fixed-16384-array CDQ program for chains/count
+    // (bead dreamcounter-051cec): allocates a 32768-cell segment tree and a
+    // 16384-cell bucket array up front, then runs CDQ with fixed loop 15.
+    let fast_src = r#"
+let md = 1000003
+let nn = 16384
+let upd t p v = fst (loop 15 (t, p + nn) (fun _ (t, q) -> if q >= 1 then (array_set t q ((array_get t q + v) mod md), q / 2) else (t, q)))
+let qry t y = (fst (loop 15 (0, y + nn) (fun _ (s, r) -> if r mod 2 = 1 then (s + array_get t (r - 1), r / 2) else (s, r / 2)))) mod md
+let solve xs ys =
+  let n = length xs in
+  if n = 0 then 0 else
+  let ya = array_of_list ys in
+  let z = array_tabulate (2 * nn) (fun _ -> 0) in
+  let b0 = array_tabulate nn (fun _ -> []) in
+  let bk = foldl (fun b (x, i) -> array_set b x (i :: array_get b x)) b0 (zip xs (range 0 n)) in
+  let s0 = concat (array_to_list bk) in
+  let node = bfix 40 (fun self (l, r, s, dp) ->
+    if r - l = 1 then array_set dp l ((array_get dp l + 1) mod md) else
+    let m = (l + r) / 2 in
+    let sl = filter (fun i -> i < m) s in
+    let sr = filter (fun i -> not (i < m)) s in
+    let dp1 = self (l, m, sl, dp) in
+    let (_, dp2) = foldl (fun (t, d) i -> if i < m then (upd t (array_get ya i) (array_get dp1 i), d) else (t, array_set d i ((array_get d i + qry t (array_get ya i)) mod md))) (z, dp1) s in
+    self (m, r, sr, dp2)) in
+  let res = node (0, n, s0, array_tabulate n (fun _ -> 0)) in
+  (sum (array_to_list res)) mod md
+"#;
+    let naive_src = format!("{}\nlet solve xs ys = chains_naive xs ys\n", chains::SOURCE);
+
+    let mut v = Verifier::new(&[], dc_tasks::harness::DEFAULT_MAX_MEMORY).unwrap();
+    let family = task("chains/count").expect("chains/count exists");
+    let Check::Passed {
+        program: fast_prog, ..
+    } = v.check_with_gate(&*family, fast_src, true)
+    else {
+        panic!("fast chains/count program did not pass examples");
+    };
+    let Check::Passed {
+        program: naive_prog,
+        ..
+    } = v.check_with_gate(&*family, &naive_src, true)
+    else {
+        panic!("naive chains/count program did not pass examples");
+    };
+
+    let fast_cost = measure_program(&v, "chains/count", &fast_prog, &mut || false, "");
+    let naive_cost = measure_program(&v, "chains/count", &naive_prog, &mut || false, "");
+
+    assert_eq!(
+        verdict(&fast_cost),
+        &CostVerdict::Class(CostClass::NLogN),
+        "fast chains/count cost: {fast_cost:?}"
+    );
+    assert_eq!(
+        verdict(&naive_cost),
+        &CostVerdict::Class(CostClass::Quadratic),
+        "naive chains/count cost: {naive_cost:?}"
+    );
+    let costs = member_costs(&[
+        Member {
+            dl: 100,
+            growth: growth(Some(&fast_cost)),
+        },
+        Member {
+            dl: 100,
+            growth: growth(Some(&naive_cost)),
+        },
+    ]);
+    let fast_c = costs[0].expect("fast is correct").c;
+    let naive_c = costs[1].expect("naive is correct").c;
+    assert!(
+        fast_c < naive_c,
+        "fast chains program ({fast_c}) must beat naive ({naive_c})"
+    );
+    // Gated families raise small-size fuel to DEFAULT_EXAMPLE_FUEL (capped by
+    // the largest size's fuel); ungated families stay at 10 × reference.
+    let chain_plan = fuel_plan("chains/count").unwrap();
+    assert_eq!(
+        chain_plan.sizes()[0].fuel,
+        dc_tasks::harness::DEFAULT_EXAMPLE_FUEL
+    );
+    assert!(chain_plan
+        .sizes()
+        .windows(2)
+        .all(|w| w[0].fuel <= w[1].fuel));
+    let sorted_plan = fuel_plan("sorted-order/inversions").unwrap();
+    assert_eq!(
+        sorted_plan.sizes()[0].fuel,
+        10 * sorted_plan.sizes()[0].reference_steps.unwrap()
+    );
 }

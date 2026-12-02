@@ -1146,3 +1146,30 @@ fn a_gate_that_disagrees_with_the_oracle_is_a_defect() {
         other => panic!("expected the gate to disagree; got {other:?}"),
     }
 }
+
+#[test]
+fn fuel_plan_with_floor_raises_small_sizes_without_exceeding_top_size() {
+    let mut arena = Arena::new();
+    let rev = parse(&mut arena, REV);
+    let plan = FuelPlan::from_reference(&ListReverse, &arena, rev, &config()).unwrap();
+    let orig: Vec<u64> = plan.sizes().iter().map(|s| s.fuel).collect();
+    let top = *orig.last().unwrap();
+    assert!(orig[0] < top);
+
+    // Zero floor is a no-op.
+    assert_eq!(plan.clone().with_floor(0), plan);
+
+    // Mid-range floor raises only sizes below it and keeps reference_steps.
+    let mid = (orig[0] + top) / 2;
+    let floored = plan.clone().with_floor(mid);
+    for (s, o) in floored.sizes().iter().zip(plan.sizes()) {
+        assert_eq!(s.n, o.n);
+        assert_eq!(s.reference_steps, o.reference_steps);
+        assert_eq!(s.fuel, o.fuel.max(mid));
+    }
+    assert!(floored.sizes().windows(2).all(|w| w[0].fuel <= w[1].fuel));
+
+    // A floor above the top size caps at the top size.
+    let capped = plan.with_floor(top.saturating_mul(10));
+    assert!(capped.sizes().iter().all(|s| s.fuel == top));
+}

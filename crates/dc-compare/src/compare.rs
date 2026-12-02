@@ -25,9 +25,9 @@ pub enum Metric {
     /// Programs passed over programs the batches issued asked for
     /// (dreamcounter-70c43d).
     PassRate,
-    /// Programs passed whose growth class is `n log n` or better (rank 3 or
-    /// less in D27), over programs the batches issued asked for
-    /// (dreamcounter-a86001).
+    /// Programs passed whose growth class is `n log² n` or better (rank 4 or
+    /// less in D27, i.e. strictly sub-quadratic), over programs the batches
+    /// issued asked for (dreamcounter-a86001, dreamcounter-051cec).
     CheapRate,
     /// Programs that gave, on the first example they failed, the value of
     /// their task's known mistake, over programs the batches issued asked
@@ -156,21 +156,23 @@ impl From<TestError> for CompareError {
     }
 }
 
-/// The rank of a class in D27: its position from `1` (0) to `2ⁿ` (6).
+/// The rank of a class in D27: its position from `1` (0) to `2ⁿ` (7).
 pub fn class_rank(c: CostClass) -> u32 {
     class_cost(match c {
         CostClass::Constant => GrowthClass::Constant,
         CostClass::Log => GrowthClass::Log,
         CostClass::Linear => GrowthClass::Linear,
         CostClass::NLogN => GrowthClass::NLogN,
+        CostClass::NLog2N => GrowthClass::NLog2N,
         CostClass::Quadratic => GrowthClass::Quadratic,
         CostClass::Cubic => GrowthClass::Cubic,
         CostClass::Exponential => GrowthClass::Exponential,
     })
 }
 
-/// The largest rank a cheap program's class has: `n log n`.
-pub const CHEAP_RANK: u32 = 3;
+/// The largest rank a cheap program's class has: `n log² n` (strictly
+/// sub-quadratic).
+pub const CHEAP_RANK: u32 = 4;
 
 /// What came in for one task in one iteration of one run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]

@@ -1364,7 +1364,7 @@ fn a_large_lambda_puts_the_program_that_grows_slower_first_in_each_frontier() {
         );
     }
     let zero = at_zero.report.selection.unwrap();
-    assert_eq!((zero.changed, zero.total_cost), (0, 3 * 4));
+    assert_eq!((zero.changed, zero.total_cost), (0, 3 * 5));
     // At lambda 1e6 Stitch is given only the linear programs, so the
     // library is learned from them alone: each is rewritten with it, and
     // each quadratic program stays as it came in. The rewritten linear

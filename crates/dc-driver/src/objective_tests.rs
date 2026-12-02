@@ -28,7 +28,7 @@ fn selected(members: &[Member], lambda: f64) -> Selection {
 #[test]
 fn class_cost_is_the_position_in_order_of_growth() {
     let costs: Vec<u32> = GrowthClass::ALL.iter().map(|&c| class_cost(c)).collect();
-    assert_eq!(costs, vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(costs, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn a_refused_member_gets_the_largest_fitted_cost_in_its_task_plus_one() {
     ];
     let costs = member_costs(&members);
     let c: Vec<u32> = costs.iter().map(|m| m.expect("correct").c).collect();
-    assert_eq!(c, vec![2, 5, 4, 5, 5]);
+    assert_eq!(c, vec![2, 6, 5, 6, 6]);
     let causes: Vec<Option<Unfitted>> =
         costs.iter().map(|m| m.expect("correct").unfitted).collect();
     assert_eq!(
@@ -101,7 +101,7 @@ fn the_timeout_penalty_exceeds_every_fitted_and_every_refusal_value() {
         .map(|&c| class_cost(c))
         .max()
         .expect("there are classes");
-    assert_eq!(largest_fitted, 6);
+    assert_eq!(largest_fitted, 7);
     // A refusal is at most the largest fitted cost plus one, which is
     // NO_FITTED_REFUSAL_COST.
     assert_eq!(NO_FITTED_REFUSAL_COST, largest_fitted + 1);
@@ -177,11 +177,11 @@ fn at_lambda_zero_selection_is_by_description_length_with_the_earliest_on_a_tie(
 
 #[test]
 fn a_shorter_slower_member_wins_until_lambda_pays_for_the_difference() {
-    // n² at 100, n at 110: the n program costs 2 less, so it wins once
-    // 2λ > 10.
+    // n² (5) at 100, n (2) at 115: the n program costs 3 less, so it wins once
+    // 3λ > 15.
     let members = [
         fitted(100, GrowthClass::Quadratic),
-        fitted(110, GrowthClass::Linear),
+        fitted(115, GrowthClass::Linear),
     ];
     assert_eq!(selected(&members, 4.9).index, 0);
     assert_eq!(selected(&members, 5.0).index, 0);
@@ -198,12 +198,12 @@ fn a_task_whose_members_are_all_unfitted_still_contributes_a_term() {
     frontiers.insert("fitted".to_owned(), vec![fitted(20, GrowthClass::Linear)]);
     let j = objective(1000, &frontiers, 2.0).expect("lambda is valid");
     let s = j.tasks.get("all_unfitted").expect("the task contributes");
-    // 70 + 2·8 = 86 is less than 80 + 2·7 = 94: the timed-out member is
+    // 70 + 2·9 = 88 is less than 80 + 2·8 = 96: the timed-out member is
     // shorter by more than λ pays for.
     assert_eq!(s.index, 0);
-    assert_eq!(s.score, 86.0);
+    assert_eq!(s.score, 88.0);
     assert_eq!(s.cost.unfitted, Some(Unfitted::TimedOut));
-    assert_eq!(j.total, 1000.0 + 86.0 + (20.0 + 2.0 * 2.0));
+    assert_eq!(j.total, 1000.0 + 88.0 + (20.0 + 2.0 * 2.0));
     assert_eq!(j.total_cost(), u64::from(TIMEOUT_COST) + 2);
 
     let mut refused_only = BTreeMap::new();
@@ -212,7 +212,7 @@ fn a_task_whose_members_are_all_unfitted_still_contributes_a_term() {
     let s = j.tasks.get("t").expect("the task contributes");
     assert_eq!(s.cost.c, NO_FITTED_REFUSAL_COST);
     assert_eq!(s.cost.unfitted, Some(Unfitted::Refused(Refusal::TooNoisy)));
-    assert_eq!(j.total, 80.0 + 7.0);
+    assert_eq!(j.total, 80.0 + f64::from(NO_FITTED_REFUSAL_COST));
 }
 
 #[test]
@@ -378,12 +378,12 @@ fn the_first_member_rank_gives_is_the_one_select_gives() {
 #[test]
 fn rank_keeps_the_given_order_among_members_with_equal_scores() {
     let members = [
-        fitted(12, GrowthClass::Linear),
+        fitted(13, GrowthClass::Linear),
         fitted(10, GrowthClass::Quadratic),
-        fitted(12, GrowthClass::Linear),
+        fitted(13, GrowthClass::Linear),
         fitted(10, GrowthClass::Quadratic),
     ];
-    // At λ = 1 every score is 14.
+    // At λ = 1 every score is 15.
     assert_eq!(rank(&members, 1.0).unwrap(), vec![0, 1, 2, 3]);
 }
 
