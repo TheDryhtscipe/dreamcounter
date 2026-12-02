@@ -262,6 +262,140 @@ fn renaming_walks_are_charged_to_the_limit() {
     assert_eq!(rs.take_steps(), 0);
 }
 
+/// Expands `prog` under `libs` with no limit. Gives the steps the program took
+/// and the nodes it added to the arena.
+fn steps_and_growth(a: &mut Arena, libs: &[LibDef], prog: TermId) -> (u64, u64) {
+    let mut ex = Expander::with_step_limit(a, libs, u64::MAX).expect("libraries");
+    let before = a.len();
+    ex.expand(a, prog).expect("expand");
+    (ex.spent, u64::try_from(a.len() - before).unwrap())
+}
+
+#[test]
+fn eta_binders_are_charged_so_the_arena_grows_by_at_most_a_node_a_step() {
+    let mut a = Arena::new();
+    // A library of 500 parameters that uses none: a bare reference to it is one
+    // task, and its expansion is 500 new lambdas.
+    let n = 500;
+    let mut term = a.int(7);
+    for _ in 0..n {
+        term = a.lam(term);
+    }
+    let libs = [LibDef { arity: n, term }];
+    // The same lambdas over another body, so the expansion's nodes are new.
+    let seven = a.int(7);
+    let pair = a.prim(Prim::Pair);
+    let lib = a.lib(LibId(0));
+    let prog = a.apps(pair, &[lib, seven]);
+    let mut other = a.int(8);
+    for _ in 0..n {
+        other = a.lam(other);
+    }
+    let libs8 = [LibDef {
+        arity: n,
+        term: other,
+    }];
+    for libs in [&libs, &libs8] {
+        let (spent, grown) = steps_and_growth(&mut a, libs, prog);
+        assert!(grown <= spent, "{grown} nodes in {spent} steps");
+    }
+    // The second library's expansion shares nothing with the arena.
+    let (spent, grown) = steps_and_growth(&mut a, &libs8, lib);
+    assert_eq!(grown, 0, "expanded once already");
+    assert!(spent >= u64::from(n));
+}
+
+#[test]
+fn the_arguments_of_a_use_are_charged() {
+    let mut a = Arena::new();
+    // 500 parameters, none used: the use is one task with one subtask, and
+    // collecting its 500 arguments is the rest of the work.
+    let n = 500u32;
+    let mut term = a.int(7);
+    for _ in 0..n {
+        term = a.lam(term);
+    }
+    let libs = [LibDef { arity: n, term }];
+    let lib = a.lib(LibId(0));
+    let args: Vec<TermId> = (0..n).map(|i| a.int(i64::from(i))).collect();
+    let prog = a.apps(lib, &args);
+    let (spent, _) = steps_and_growth(&mut a, &libs, prog);
+    assert!(spent >= u64::from(n), "{spent} steps for {n} arguments");
+}
+
+#[test]
+fn renaming_walks_are_charged_to_the_program() {
+    let mut a = Arena::new();
+    let libs = defs(&mut a, &[("(lam (lam $1))", 1)]);
+    // `λ. L (λ. L (λ. ... (λ. body)))` with n uses, where body mentions each of the
+    // 2n + 1 binders around its expansion's position. Each use and each lambda adds
+    // a breakpoint, so renaming the body's variables walks about n^2 breakpoints,
+    // in a number of tasks linear in n.
+    let n = 300u32;
+    let pair = a.prim(Prim::Pair);
+    let mut body = a.var(0);
+    for j in 1..=n {
+        let v = a.var(j);
+        body = a.apps(pair, &[v, body]);
+    }
+    let lib = a.lib(LibId(0));
+    let mut t = body;
+    for _ in 0..n {
+        let l = a.lam(t);
+        t = a.app(lib, l);
+    }
+    let prog = a.lam(t);
+    let mut ex = Expander::with_step_limit(&mut a, &libs, u64::MAX).expect("libraries");
+    let planned_before = ex.planned;
+    ex.expand(&mut a, prog).expect("expand");
+    let planned = u64::try_from(ex.planned - planned_before).unwrap();
+    let n = u64::from(n);
+    assert!(planned <= 20 * n, "{planned} subtasks for {n} levels");
+    assert!(
+        ex.spent >= n * n / 4,
+        "{} steps for {n} levels: the walks are not charged",
+        ex.spent
+    );
+}
+
+#[test]
+fn a_large_run_leaves_no_large_table_behind() {
+    let mut a = Arena::new();
+    let libs = defs(&mut a, &[("(lam (lam (pair $1 $0)))", 1)]);
+    let mut ex = Expander::new(&mut a, &libs).expect("libraries");
+    let capacity = |ex: &Expander| {
+        [
+            ex.memo.capacity(),
+            ex.sites.capacity(),
+            ex.renamings.points.capacity(),
+            ex.renamings.index.capacity(),
+            ex.renamings.restricted.capacity(),
+        ]
+    };
+    let big = lambda_nested_open_uses(&mut a, 50_000);
+    ex.expand(&mut a, big).expect("expand");
+    let after = capacity(&ex);
+    assert!(
+        after.iter().all(|&c| c <= 4 * KEPT_CAPACITY),
+        "capacities after a large program: {after:?}"
+    );
+    // The same after a run that is refused, and after library bodies.
+    let mut small = Expander::with_step_limit(&mut a, &libs, 100_000).expect("libraries");
+    assert!(small.expand(&mut a, big).is_err());
+    let after = capacity(&small);
+    assert!(
+        after.iter().all(|&c| c <= 4 * KEPT_CAPACITY),
+        "capacities after a refused program: {after:?}"
+    );
+    let chain = doubling_chain(&mut a, LET_BODY, 14);
+    let ex = Expander::new(&mut a, &chain).expect("libraries");
+    let after = capacity(&ex);
+    assert!(
+        after.iter().all(|&c| c <= 4 * KEPT_CAPACITY),
+        "capacities after large library bodies: {after:?}"
+    );
+}
+
 #[test]
 fn the_limit_errors_say_what_was_too_large() {
     let lib = ExpandError::TooLarge {

@@ -222,9 +222,9 @@ pub fn expand(arena: &mut Arena, libs: &[LibDef], root: TermId) -> Result<TermId
 ///
 /// Between programs it keeps only the expanded library bodies and two tables with
 /// one entry per arena node, free depths and application heads, which grow as the
-/// arena does. The tables
-/// for one program are dropped when its expansion ends, so they are not shared
-/// between programs.
+/// arena does. The tables for one program are emptied when its expansion ends, and
+/// a large one is dropped, so they are not shared between programs and a small
+/// program after a large one does not pay for the large one's tables.
 #[derive(Clone, Debug)]
 pub struct Expander {
     /// For each library: its arity and its body with every library use expanded.
@@ -324,8 +324,12 @@ impl Expander {
         preparing: Option<LibId>,
     ) -> Result<TermId, ExpandError> {
         let out = self.run(arena, root, preparing);
-        self.memo.clear();
-        self.sites.clear();
+        reset_map(&mut self.memo);
+        if self.sites.capacity() > KEPT_CAPACITY {
+            self.sites = Vec::new();
+        } else {
+            self.sites.clear();
+        }
         self.renamings.clear();
         out
     }
@@ -697,6 +701,20 @@ enum Frame {
     Build(Task, Shape, Vec<Task>),
 }
 
+/// The table capacity an [`Expander`] keeps from one run to the next. A larger
+/// table is replaced, so that the next run does not pay to clear it.
+const KEPT_CAPACITY: usize = 1024;
+
+/// Empties `map`. A table larger than [`KEPT_CAPACITY`] is replaced, because
+/// clearing a hash table takes time in proportion to its capacity, not its length.
+fn reset_map<K, V>(map: &mut HashMap<K, V, KeyHasher>) {
+    if map.capacity() > KEPT_CAPACITY {
+        *map = HashMap::default();
+    } else {
+        map.clear();
+    }
+}
+
 /// Index of a [`Site`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SiteId(u32);
@@ -776,8 +794,12 @@ impl Renamings {
     /// Drops every renaming but the identity.
     fn clear(&mut self) {
         self.points.truncate(1);
-        self.index.clear();
-        self.restricted.clear();
+        if self.points.capacity() > KEPT_CAPACITY {
+            self.points.shrink_to_fit();
+        }
+        reset_map(&mut self.index);
+        reset_map(&mut self.restricted);
+        self.steps = 0;
     }
 
     fn get(&self, r: RenId) -> Option<Point> {
