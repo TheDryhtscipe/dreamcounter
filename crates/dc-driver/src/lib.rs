@@ -105,6 +105,7 @@
 
 mod bucketing;
 pub mod objective;
+pub mod refactor;
 
 pub use objective::{Growth, Lambda};
 
@@ -624,7 +625,7 @@ fn expr_cost(e: &Expr) -> u64 {
 
 /// The names of a library of `len` entries and of the prelude's functions, as
 /// the bridge gives them to Stitch ([`dc_compress::library_names`]).
-fn names(len: usize, prelude: Option<&Prelude>) -> Result<LibNames, DriverError> {
+pub(crate) fn names(len: usize, prelude: Option<&Prelude>) -> Result<LibNames, DriverError> {
     let len = u32::try_from(len).map_err(|_| DriverError::LibraryTooLarge)?;
     // The learned names fail only for a library that reaches PRELUDE_LIB_BASE
     // entries, so an error is about a prelude name.
@@ -633,7 +634,7 @@ fn names(len: usize, prelude: Option<&Prelude>) -> Result<LibNames, DriverError>
 
 /// `id` as text. Every program in the pool and every abstraction kept is
 /// checked first, so this fails only on a bug.
-fn print(arena: &Arena, id: TermId) -> Result<String, DriverError> {
+pub(crate) fn print(arena: &Arena, id: TermId) -> Result<String, DriverError> {
     sexpr::print(arena, id).map_err(|_| DriverError::TooLarge)
 }
 
@@ -662,19 +663,19 @@ fn max_lib(arena: &Arena, prelude: Option<&Prelude>, id: TermId) -> Option<usize
 }
 
 /// The checked library: its definitions, an expander, and their schemes.
-struct Library<'a> {
+pub(crate) struct Library<'a> {
     /// The prelude the programs may use.
-    prelude: Option<&'a Prelude>,
+    pub(crate) prelude: Option<&'a Prelude>,
     /// The definitions as given, which may use the prelude.
-    defs: Vec<LibDef>,
+    pub(crate) defs: Vec<LibDef>,
     /// Expands the learned abstractions, over terms with the prelude already
     /// expanded.
-    expander: Expander,
-    schemes: Vec<Scheme>,
+    pub(crate) expander: Expander,
+    pub(crate) schemes: Vec<Scheme>,
 }
 
 impl<'a> Library<'a> {
-    fn load(
+    pub(crate) fn load(
         arena: &mut Arena,
         prelude: Option<&'a Prelude>,
         entries: &[LibraryEntry],
@@ -732,7 +733,7 @@ impl<'a> Library<'a> {
     /// Parses `text` and checks that it can be printed again, is closed,
     /// expands, and types against `signature`. Returns the program and its
     /// expansion.
-    fn check(
+    pub(crate) fn check(
         &mut self,
         arena: &mut Arena,
         text: &str,
@@ -760,7 +761,7 @@ impl<'a> Library<'a> {
 }
 
 /// [`infer`] with the prelude's schemes added to `schemes`.
-fn infer_in(
+pub(crate) fn infer_in(
     arena: &Arena,
     prelude: Option<&Prelude>,
     term: TermId,
@@ -773,7 +774,7 @@ fn infer_in(
 }
 
 /// [`check`] with the prelude's schemes added to `schemes`.
-fn check_in(
+pub(crate) fn check_in(
     arena: &Arena,
     prelude: Option<&Prelude>,
     term: TermId,
@@ -1177,7 +1178,7 @@ fn run_stitch(
 /// out (D1). That is a little work for a partial application such as
 /// `(add 1)`, and can be a great deal for one that builds a table; the rule
 /// does not tell them apart.
-fn is_value(arena: &Arena, body: TermId) -> bool {
+pub(crate) fn is_value(arena: &Arena, body: TermId) -> bool {
     matches!(
         arena.get(body),
         Term::Lam(_) | Term::Int(_) | Term::Bool(_) | Term::Unit | Term::Prim(_) | Term::Lib(_)
@@ -1381,6 +1382,117 @@ pub fn replace_nodes(
     memo[&root]
 }
 
+/// Result of [`inline_new_libs`]: the kept library definitions and transformed
+/// roots, or why expansion of the inlined abstractions failed.
+pub(crate) type Inlined = Result<(Vec<LibDef>, Vec<TermId>), String>;
+
+/// Macro-inlines every abstraction in `new_libs` whose `inline_mask` entry is
+/// true into the remaining entries of `new_libs` and into `roots`, renumbering
+/// the remaining entries densely starting at `old_len` and preserving all
+/// existing library (`< old_len`) and prelude references untouched.
+///
+/// A use is written out by expansion (D1), and the expander replaces every
+/// library reference it meets. So each reference that stays is first put aside
+/// as an integer literal that occurs nowhere in the terms, and put back after.
+pub(crate) fn inline_new_libs(
+    arena: &mut Arena,
+    old_len: usize,
+    new_libs: &[LibDef],
+    inline_mask: &[bool],
+    roots: &[TermId],
+) -> Result<Inlined, DriverError> {
+    assert_eq!(new_libs.len(), inline_mask.len());
+    if !inline_mask.contains(&true) {
+        return Ok(Ok((new_libs.to_vec(), roots.to_vec())));
+    }
+
+    let all_roots: Vec<TermId> = new_libs
+        .iter()
+        .map(|d| d.term)
+        .chain(roots.iter().copied())
+        .collect();
+    let (ints, libs) = ints_and_libs(arena, &all_roots);
+    // `aside` sends a reference that stays to its literal, and a reference to
+    // an inlined abstraction to that abstraction's place among the inlined.
+    // `back` sends each literal to the reference under the new numbering.
+    let mut aside = HashMap::new();
+    let mut back = HashMap::new();
+    let mut fresh = (i64::MIN..).filter(|n| !ints.contains(n));
+    for (node, LibId(l)) in libs {
+        let new = (l as usize)
+            .checked_sub(old_len)
+            .filter(|&j| j < inline_mask.len());
+        let (to, lib) = match new {
+            Some(j) if inline_mask[j] => {
+                let rank = inline_mask[..j].iter().filter(|&&r| r).count();
+                let rank = u32::try_from(rank).map_err(|_| DriverError::LibraryTooLarge)?;
+                (arena.intern(Term::Lib(LibId(rank))), None)
+            }
+            Some(j) => {
+                let before = inline_mask[..j].iter().filter(|&&r| r).count();
+                let id = u32::try_from(old_len + j - before)
+                    .map_err(|_| DriverError::LibraryTooLarge)?;
+                let n = fresh.next().ok_or(DriverError::LibraryTooLarge)?;
+                (arena.int(n), Some(LibId(id)))
+            }
+            None => {
+                let n = fresh.next().ok_or(DriverError::LibraryTooLarge)?;
+                (arena.int(n), Some(LibId(l)))
+            }
+        };
+        aside.insert(node, to);
+        if let Some(lib) = lib {
+            let lib = arena.intern(Term::Lib(lib));
+            back.insert(to, lib);
+        }
+    }
+
+    let mut aside_memo = HashMap::new();
+    let mut put = |arena: &mut Arena, t: TermId| replace_nodes(arena, t, &aside, &mut aside_memo);
+    let inlined_defs: Vec<LibDef> = new_libs
+        .iter()
+        .zip(inline_mask)
+        .filter(|&(_, &r)| r)
+        .map(|(def, _)| LibDef {
+            arity: def.arity,
+            term: put(arena, def.term),
+        })
+        .collect();
+    let mut expander = match Expander::new(arena, &inlined_defs) {
+        Ok(x) => x,
+        Err(e) => return Ok(Err(format!("the refused abstractions do not expand: {e}"))),
+    };
+    let mut back_memo = HashMap::new();
+    let mut write_out = |arena: &mut Arena, t: TermId| -> Result<TermId, String> {
+        let t = put(arena, t);
+        let t = expander
+            .expand(arena, t)
+            .map_err(|e| format!("a use of a refused abstraction does not expand: {e}"))?;
+        Ok(replace_nodes(arena, t, &back, &mut back_memo))
+    };
+
+    let mut kept_libs = Vec::new();
+    for (def, &r) in new_libs.iter().zip(inline_mask) {
+        if !r {
+            match write_out(arena, def.term) {
+                Ok(term) => kept_libs.push(LibDef {
+                    arity: def.arity,
+                    term,
+                }),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    }
+    let mut out_roots = Vec::with_capacity(roots.len());
+    for &p in roots {
+        match write_out(arena, p) {
+            Ok(t) => out_roots.push(t),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok((kept_libs, out_roots)))
+}
+
 /// The second part of step 4 of the crate docs, for a step that refuses
 /// bucketing abstractions: each new abstraction of `c` that is bucketing is
 /// written out where the other abstractions and the rewritten programs use
@@ -1389,11 +1501,6 @@ pub fn replace_nodes(
 /// `found` holds as Stitch found it. Returns the compression changed so, and
 /// the abstractions written out; or why the refused abstractions do not
 /// expand.
-///
-/// A use is written out by expansion (D1), and the expander replaces every
-/// library reference it meets. So each reference that stays is first put
-/// aside as an integer literal that occurs nowhere in the terms, and put
-/// back after.
 fn write_out_bucketing(
     arena: &mut Arena,
     old: &[LibDef],
@@ -1415,100 +1522,21 @@ fn write_out_bucketing(
     if !refused.contains(&true) {
         return Ok(Ok((c.clone(), Vec::new())));
     }
-
-    let roots: Vec<TermId> = c
-        .new_libs
-        .iter()
-        .map(|d| d.term)
-        .chain(c.rewritten.iter().copied())
-        .collect();
-    let (ints, libs) = ints_and_libs(arena, &roots);
-    // `aside` sends a reference that stays to its literal, and a reference to
-    // a refused abstraction to that abstraction's place among the refused.
-    // `back` sends each literal to the reference under the new numbering.
-    let mut aside = HashMap::new();
-    let mut back = HashMap::new();
-    let mut fresh = (i64::MIN..).filter(|n| !ints.contains(n));
-    for (node, LibId(l)) in libs {
-        let new = (l as usize)
-            .checked_sub(old_len)
-            .filter(|&j| j < refused.len());
-        let (to, lib) = match new {
-            Some(j) if refused[j] => {
-                let rank = refused[..j].iter().filter(|&&r| r).count();
-                let rank = u32::try_from(rank).map_err(|_| DriverError::LibraryTooLarge)?;
-                (arena.intern(Term::Lib(LibId(rank))), None)
-            }
-            Some(j) => {
-                let before = refused[..j].iter().filter(|&&r| r).count();
-                let id = u32::try_from(old_len + j - before)
-                    .map_err(|_| DriverError::LibraryTooLarge)?;
-                let n = fresh.next().ok_or(DriverError::LibraryTooLarge)?;
-                (arena.int(n), Some(LibId(id)))
-            }
-            None => {
-                let n = fresh.next().ok_or(DriverError::LibraryTooLarge)?;
-                (arena.int(n), Some(LibId(l)))
-            }
+    let (new_libs, rewritten) =
+        match inline_new_libs(arena, old_len, &c.new_libs, refused, &c.rewritten)? {
+            Ok(pair) => pair,
+            Err(e) => return Ok(Err(e)),
         };
-        aside.insert(node, to);
-        if let Some(lib) = lib {
-            let lib = arena.intern(Term::Lib(lib));
-            back.insert(to, lib);
-        }
-    }
-
-    let mut aside_memo = HashMap::new();
-    let mut put = |arena: &mut Arena, t: TermId| replace_nodes(arena, t, &aside, &mut aside_memo);
-    let refused_defs: Vec<LibDef> = c
-        .new_libs
+    let written_out = refused
         .iter()
-        .zip(refused)
-        .filter(|&(_, &r)| r)
-        .map(|(def, _)| LibDef {
-            arity: def.arity,
-            term: put(arena, def.term),
+        .zip(origin)
+        .filter(|&(&r, _)| r)
+        .map(|(_, &i)| WrittenOut {
+            abstraction: i,
+            term: sexpr::print(arena, found[i].term).unwrap_or_default(),
+            bucketing: true,
         })
         .collect();
-    let mut expander = match Expander::new(arena, &refused_defs) {
-        Ok(x) => x,
-        Err(e) => return Ok(Err(format!("the refused abstractions do not expand: {e}"))),
-    };
-    let mut back_memo = HashMap::new();
-    let mut write_out = |arena: &mut Arena, t: TermId| -> Result<TermId, String> {
-        let t = put(arena, t);
-        let t = expander
-            .expand(arena, t)
-            .map_err(|e| format!("a use of a refused abstraction does not expand: {e}"))?;
-        Ok(replace_nodes(arena, t, &back, &mut back_memo))
-    };
-
-    let mut new_libs = Vec::new();
-    let mut written_out = Vec::new();
-    for ((def, &r), &i) in c.new_libs.iter().zip(refused).zip(origin) {
-        if r {
-            written_out.push(WrittenOut {
-                abstraction: i,
-                term: sexpr::print(arena, found[i].term).unwrap_or_default(),
-                bucketing: true,
-            });
-        } else {
-            match write_out(arena, def.term) {
-                Ok(term) => new_libs.push(LibDef {
-                    arity: def.arity,
-                    term,
-                }),
-                Err(e) => return Ok(Err(e)),
-            }
-        }
-    }
-    let mut rewritten = Vec::with_capacity(c.rewritten.len());
-    for &p in &c.rewritten {
-        match write_out(arena, p) {
-            Ok(t) => rewritten.push(t),
-            Err(e) => return Ok(Err(e)),
-        }
-    }
     Ok(Ok((
         Compression {
             new_libs,

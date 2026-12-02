@@ -308,9 +308,13 @@ fn best(
         let Some(cost) = costs[index] else { continue };
         let better = |b: usize| {
             let b_cost = costs[b].expect("best holds only correct members");
-            let dl_gap = (i128::from(members[index].dl) - i128::from(members[b].dl)) as f64;
-            let cost_gap = lambda * (f64::from(b_cost.c) - f64::from(cost.c));
-            dl_gap < cost_gap
+            improves(
+                u128::from(members[b].dl),
+                u64::from(b_cost.c),
+                u128::from(members[index].dl),
+                u64::from(cost.c),
+                Lambda(lambda),
+            )
         };
         if best.is_none_or(better) {
             best = Some(index);
@@ -391,6 +395,84 @@ pub fn objective(
         tasks,
         total,
     })
+}
+
+/// Compares an integer `a` against the exact rational value `lambda * d`,
+/// where `0.0 < lambda <= MAX_LAMBDA` (`2⁶⁴`) and `d > 0`.
+///
+/// Decomposes IEEE-754 `lambda` into `mantissa * 2^exp`. Because
+/// `lambda <= 2⁶⁴`, `mantissa <= 2⁵³` and `exp <= 12` (with `mantissa == 2⁵²`
+/// when `exp == 12`), so `mantissa * d` fits in `u128` (`< 2¹¹⁷`) and
+/// `(mantissa * d) << exp` fits in `u128` (`<= 2¹²⁸ - 2⁶⁴`) for every valid
+/// `lambda` and every `d: u64`.
+fn cmp_u128_vs_lambda_mul_u64(a: u128, lambda: f64, d: u64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let bits = lambda.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp): (u64, i32) = if exp_bits == 0 {
+        // Subnormal: lambda = frac * 2^-1074.
+        (frac, -1074)
+    } else {
+        // Normal: lambda = (2^52 + frac) * 2^(exp_bits - 1023 - 52).
+        ((1u64 << 52) | frac, exp_bits - 1075)
+    };
+    let prod = u128::from(mantissa) * u128::from(d);
+    if exp >= 0 {
+        let rhs = prod << (exp as u32);
+        a.cmp(&rhs)
+    } else {
+        let shift = (-exp) as u32;
+        if shift >= 128 {
+            // 0 < prod < 2^117 < 2^shift, so 0 < prod / 2^shift < 1.
+            if a == 0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        } else {
+            let quot = prod >> shift;
+            let rem = prod & ((1u128 << shift) - 1);
+            match a.cmp(&quot) {
+                Ordering::Equal if rem > 0 => Ordering::Less,
+                ord => ord,
+            }
+        }
+    }
+}
+
+/// Whether `(dl_after, cost_after)` achieves a strictly smaller objective value
+/// `dl + λ · cost` than `(dl_before, cost_before)`.
+///
+/// Compares the exact integer gap `|dl_after − dl_before|` against the exact
+/// IEEE-754 value `λ · |cost_before − cost_after|` without `f64` rounding of
+/// description lengths or totals.
+pub fn improves(
+    dl_before: u128,
+    cost_before: u64,
+    dl_after: u128,
+    cost_after: u64,
+    lambda: Lambda,
+) -> bool {
+    use std::cmp::Ordering;
+
+    if cost_before == cost_after || lambda.is_zero() {
+        return dl_after < dl_before;
+    }
+    if cost_after < cost_before {
+        if dl_after <= dl_before {
+            return true;
+        }
+        cmp_u128_vs_lambda_mul_u64(dl_after - dl_before, lambda.get(), cost_before - cost_after)
+            == Ordering::Less
+    } else {
+        if dl_after >= dl_before {
+            return false;
+        }
+        cmp_u128_vs_lambda_mul_u64(dl_before - dl_after, lambda.get(), cost_after - cost_before)
+            == Ordering::Greater
+    }
 }
 
 #[cfg(test)]
