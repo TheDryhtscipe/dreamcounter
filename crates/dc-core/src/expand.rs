@@ -43,6 +43,22 @@
 //! takes its arguments up to the library's arity together, so prefixes of a long
 //! application spine are shared. Every traversal uses an explicit stack, so the
 //! depth of a term is limited only by memory.
+//!
+//! # Limits
+//!
+//! Sharing does not keep every expansion small. If library `k` uses library
+//! `k - 1` twice, one use inside the other, its expansion is twice as deep, so a
+//! chain of 32 such libraries of a few nodes each has an expansion of more than
+//! 2^32 nodes. Libraries and programs can come from a proposer, so an [`Expander`]
+//! counts steps and stops with [`ExpandError::TooLarge`] when they pass its limit.
+//! A step is a task, a subtask it asks for, an argument of a library use, an η
+//! binder, or a breakpoint walked in a renaming. Time is linear in the steps taken, and the arena grows by at most
+//! one node for each step. The library bodies share one limit. Each program then
+//! gets the whole limit again.
+//!
+//! A de Bruijn index is a `u32`. An expansion that needs a larger one stops with
+//! [`ExpandError::IndexOverflow`]. Only an open term can need one before it has
+//! taken 2^32 steps: a free variable near `u32::MAX` that is moved under a binder.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -100,6 +116,18 @@ pub enum ExpandError {
         /// The number of leading lambdas its term has.
         lambdas: u32,
     },
+    /// The expansion needs more steps than the [`Expander`]'s limit allows.
+    TooLarge {
+        /// The library whose body was being expanded, or `None` for a program.
+        lib: Option<LibId>,
+        /// The limit, in steps.
+        limit: u64,
+    },
+    /// The expansion holds a de Bruijn index too large to store.
+    IndexOverflow {
+        /// The library whose body was being expanded, or `None` for a program.
+        lib: Option<LibId>,
+    },
 }
 
 impl fmt::Display for ExpandError {
@@ -129,11 +157,55 @@ impl fmt::Display for ExpandError {
                 f,
                 "library lib_{l} has arity {arity} but only {lambdas} leading lambdas"
             ),
+            ExpandError::TooLarge {
+                lib: Some(LibId(l)),
+                limit,
+            } => write!(
+                f,
+                "library lib_{l} is too large to expand: the libraries up to it need more than {limit} steps"
+            ),
+            ExpandError::TooLarge { lib: None, limit } => write!(
+                f,
+                "the program is too large to expand: it needs more than {limit} steps"
+            ),
+            ExpandError::IndexOverflow {
+                lib: Some(LibId(l)),
+            } => write!(
+                f,
+                "the expansion of library lib_{l} has a de Bruijn index above {}",
+                u32::MAX
+            ),
+            ExpandError::IndexOverflow { lib: None } => write!(
+                f,
+                "the expansion of the program has a de Bruijn index above {}",
+                u32::MAX
+            ),
         }
     }
 }
 
 impl std::error::Error for ExpandError {}
+
+impl ExpandError {
+    /// The library the error is about: the one a reference names for
+    /// [`ExpandError::UnknownLib`], otherwise the one whose definition is at fault.
+    /// `None` if the error arose in a program and names no library.
+    pub fn lib(&self) -> Option<LibId> {
+        match *self {
+            ExpandError::UnknownLib(lib)
+            | ExpandError::ForwardReference { lib, .. }
+            | ExpandError::NotClosed { lib, .. }
+            | ExpandError::TooFewLambdas { lib, .. } => Some(lib),
+            ExpandError::TooLarge { lib, .. } | ExpandError::IndexOverflow { lib } => lib,
+        }
+    }
+}
+
+/// The step limit of [`Expander::new`] and [`expand`]: about four million steps.
+///
+/// The module documentation says what a step is. Expansions of this size take
+/// about a second and add at most this many nodes to the arena.
+pub const DEFAULT_STEP_LIMIT: u64 = 1 << 22;
 
 /// Expands every library reference in `root`, using `libs` indexed by [`LibId`].
 ///
@@ -165,6 +237,10 @@ pub struct Expander {
     renamings: Renamings,
     free: FreeDepth,
     heads: SpineHeads,
+    /// The most steps that the library bodies together, or one program, may take.
+    limit: u64,
+    /// The steps taken so far: by the library bodies, then by the current program.
+    spent: u64,
     /// The number of subtasks planned, a measure of the work done.
     #[cfg(test)]
     planned: usize,
@@ -173,7 +249,19 @@ pub struct Expander {
 impl Expander {
     /// Checks `libs` and expands each library body. Library `i` may use libraries
     /// `0 .. i` only.
+    ///
+    /// The bodies together may take [`DEFAULT_STEP_LIMIT`] steps, and so may each
+    /// program expanded later.
     pub fn new(arena: &mut Arena, libs: &[LibDef]) -> Result<Expander, ExpandError> {
+        Expander::with_step_limit(arena, libs, DEFAULT_STEP_LIMIT)
+    }
+
+    /// [`Expander::new`] with `limit` in place of [`DEFAULT_STEP_LIMIT`].
+    pub fn with_step_limit(
+        arena: &mut Arena,
+        libs: &[LibDef],
+        limit: u64,
+    ) -> Result<Expander, ExpandError> {
         let mut ex = Expander {
             bodies: Vec::with_capacity(libs.len()),
             total: libs.len(),
@@ -182,6 +270,8 @@ impl Expander {
             renamings: Renamings::new(),
             free: FreeDepth::default(),
             heads: SpineHeads::default(),
+            limit,
+            spent: 0,
             #[cfg(test)]
             planned: 0,
         };
@@ -189,6 +279,8 @@ impl Expander {
             let lib = LibId(u32::try_from(i).expect("more than 2^32 libraries"));
             let free_depth = ex.free.depth(arena, def.term);
             if free_depth != 0 {
+                // A free `$4294967295` needs one binder more than a `u32` holds.
+                let free_depth = u32::try_from(free_depth).unwrap_or(u32::MAX);
                 return Err(ExpandError::NotClosed { lib, free_depth });
             }
             let lambdas = leading_lambdas(arena, def.term, def.arity);
@@ -215,7 +307,11 @@ impl Expander {
 
     /// Expands every library reference in `root`. The result contains no
     /// [`Term::Lib`] node.
+    ///
+    /// Each call may take as many steps as the expander's limit. After an error
+    /// the expander is still usable.
     pub fn expand(&mut self, arena: &mut Arena, root: TermId) -> Result<TermId, ExpandError> {
+        self.spent = 0;
         self.run_once(arena, Task::Expand(root, IDENTITY), None)
     }
 
@@ -250,7 +346,24 @@ impl Expander {
                     if self.memo.contains_key(&task) {
                         continue;
                     }
-                    match self.plan(arena, task, preparing)? {
+                    let plan = match self.plan(arena, task, preparing) {
+                        Ok(plan) => plan,
+                        Err(Stop::Error(err)) => return Err(err),
+                        Err(Stop::Overflow(Overflow)) => {
+                            return Err(ExpandError::IndexOverflow { lib: preparing })
+                        }
+                    };
+                    self.spent = self
+                        .spent
+                        .saturating_add(plan.steps())
+                        .saturating_add(self.renamings.take_steps());
+                    if self.spent > self.limit {
+                        return Err(ExpandError::TooLarge {
+                            lib: preparing,
+                            limit: self.limit,
+                        });
+                    }
+                    match plan {
                         Plan::Done(t) => {
                             self.memo.insert(task, t);
                         }
@@ -289,18 +402,22 @@ impl Expander {
         arena: &mut Arena,
         task: Task,
         preparing: Option<LibId>,
-    ) -> Result<Plan, ExpandError> {
+    ) -> Result<Plan, Stop> {
         match task {
             Task::Expand(t, r) => self.plan_expand(arena, t, r, preparing),
-            Task::Inst(b, d, site) => Ok(self.plan_inst(arena, b, d, site)),
+            Task::Inst(b, d, site) => Ok(self.plan_inst(arena, b, d, site)?),
         }
     }
 
     /// The task "expand `t`, renaming its free variables by `r`", with `r` cut down
     /// to the variables `t` has free so that equal tasks share one memo entry.
-    fn expand_task(&mut self, arena: &Arena, t: TermId, r: RenId) -> Task {
-        let fd = self.free.depth(arena, t);
-        Task::Expand(t, self.renamings.restrict(r, fd))
+    fn expand_task(&mut self, arena: &Arena, t: TermId, r: RenId) -> Result<Task, Overflow> {
+        // A term with `$4294967295` free has every index free: nothing to cut.
+        let r = match u32::try_from(self.free.depth(arena, t)) {
+            Ok(fd) => self.renamings.restrict(r, fd)?,
+            Err(_) => r,
+        };
+        Ok(Task::Expand(t, r))
     }
 
     fn plan_expand(
@@ -309,23 +426,23 @@ impl Expander {
         t: TermId,
         r: RenId,
         preparing: Option<LibId>,
-    ) -> Result<Plan, ExpandError> {
+    ) -> Result<Plan, Stop> {
         let node = arena.get(t);
         Ok(match node {
-            Term::Var(j) => Plan::Done(arena.var(self.renamings.apply(r, j))),
+            Term::Var(j) => Plan::Done(arena.var(self.renamings.apply(r, j)?)),
             Term::Int(_) | Term::Bool(_) | Term::Unit | Term::Prim(_) => Plan::Done(t),
             Term::Lam(b) => {
-                let lifted = self.renamings.lift(r);
+                let lifted = self.renamings.lift(r)?;
                 Plan::Build(
                     Shape::Rebuild(node),
-                    vec![self.expand_task(arena, b, lifted)],
+                    vec![self.expand_task(arena, b, lifted)?],
                 )
             }
             Term::Let(x, b) => {
-                let lifted = self.renamings.lift(r);
+                let lifted = self.renamings.lift(r)?;
                 let kids = vec![
-                    self.expand_task(arena, x, r),
-                    self.expand_task(arena, b, lifted),
+                    self.expand_task(arena, x, r)?,
+                    self.expand_task(arena, b, lifted)?,
                 ];
                 Plan::Build(Shape::Rebuild(node), kids)
             }
@@ -333,7 +450,7 @@ impl Expander {
                 let kids = children(&node)
                     .into_iter()
                     .map(|c| self.expand_task(arena, c, r))
-                    .collect();
+                    .collect::<Result<_, _>>()?;
                 Plan::Build(Shape::Rebuild(node), kids)
             }
             Term::App(..) | Term::Lib(_) => {
@@ -357,7 +474,10 @@ impl Expander {
                     }
                     (None, Term::App(f, x)) => Plan::Build(
                         Shape::Rebuild(node),
-                        vec![self.expand_task(arena, f, r), self.expand_task(arena, x, r)],
+                        vec![
+                            self.expand_task(arena, f, r)?,
+                            self.expand_task(arena, x, r)?,
+                        ],
                     ),
                     (None, other) => unreachable!("a library is its own head: {other:?}"),
                 }
@@ -373,16 +493,18 @@ impl Expander {
         args: &[TermId],
         r: RenId,
         preparing: Option<LibId>,
-    ) -> Result<Plan, ExpandError> {
+    ) -> Result<Plan, Stop> {
         let idx = l.0 as usize;
         if idx >= self.bodies.len() {
-            return Err(match preparing {
+            return Err(Stop::Error(match preparing {
                 Some(lib) if idx < self.total => {
                     ExpandError::ForwardReference { lib, refers_to: l }
                 }
                 _ => ExpandError::UnknownLib(l),
-            });
+            }));
         }
+        // The caller walked the spine to collect `args`: charge that walk.
+        self.spent = self.spent.saturating_add(args.len() as u64);
         let (arity, body) = self.bodies[idx];
         let k = arity as usize;
         let supplied = args.len().min(k);
@@ -397,38 +519,50 @@ impl Expander {
         let mut kids = Vec::with_capacity(1 + args.len() - supplied);
         kids.push(Task::Inst(body, 0, site));
         for &a in &args[supplied..] {
-            kids.push(self.expand_task(arena, a, r));
+            kids.push(self.expand_task(arena, a, r)?);
         }
         Ok(Plan::Build(Shape::Use { eta }, kids))
     }
 
     /// Instantiate body node `b`, at depth `d` inside the body, for use site `site`.
-    fn plan_inst(&mut self, arena: &mut Arena, b: TermId, d: u32, site: SiteId) -> Plan {
-        if self.free.depth(arena, b) <= d {
+    fn plan_inst(
+        &mut self,
+        arena: &mut Arena,
+        b: TermId,
+        d: u32,
+        site: SiteId,
+    ) -> Result<Plan, Overflow> {
+        if self.free.depth(arena, b) <= u64::from(d) {
             // No parameter occurs in `b`, and the body is already expanded.
-            return Plan::Done(b);
+            return Ok(Plan::Done(b));
         }
         let node = arena.get(b);
-        match node {
+        Ok(match node {
             Term::Var(j) => {
                 // `j >= d`, so this is parameter #i.
                 let s = &self.sites[site.0 as usize];
                 let i = s.arity - 1 - (j - d);
                 if let Some(&a) = s.args.get(i as usize) {
                     // The argument moves under the η binders and `d` body binders.
-                    let (renaming, by) = (s.renaming, d + s.eta);
-                    let r = self.renamings.after_shift(renaming, by);
-                    Plan::Build(Shape::Same, vec![self.expand_task(arena, a, r)])
+                    let by = d.checked_add(s.eta).ok_or(Overflow)?;
+                    let r = self.renamings.after_shift(s.renaming, by)?;
+                    Plan::Build(Shape::Same, vec![self.expand_task(arena, a, r)?])
                 } else {
                     // An η binder: y(i) is `$(arity - 1 - i)` at depth 0 of the body.
                     Plan::Done(arena.var(j))
                 }
             }
-            Term::Lam(c) => Plan::Build(Shape::Rebuild(node), vec![Task::Inst(c, d + 1, site)]),
-            Term::Let(x, c) => Plan::Build(
-                Shape::Rebuild(node),
-                vec![Task::Inst(x, d, site), Task::Inst(c, d + 1, site)],
-            ),
+            Term::Lam(c) => {
+                let under = d.checked_add(1).ok_or(Overflow)?;
+                Plan::Build(Shape::Rebuild(node), vec![Task::Inst(c, under, site)])
+            }
+            Term::Let(x, c) => {
+                let under = d.checked_add(1).ok_or(Overflow)?;
+                Plan::Build(
+                    Shape::Rebuild(node),
+                    vec![Task::Inst(x, d, site), Task::Inst(c, under, site)],
+                )
+            }
             _ => Plan::Build(
                 Shape::Rebuild(node),
                 children(&node)
@@ -436,7 +570,7 @@ impl Expander {
                     .map(|c| Task::Inst(c, d, site))
                     .collect(),
             ),
-        }
+        })
     }
 }
 
@@ -521,6 +655,42 @@ enum Plan {
     Build(Shape, Vec<Task>),
 }
 
+impl Plan {
+    /// The steps this plan is charged, apart from those of the renamings it
+    /// walked: one for the task, one for each subtask, and one for each η binder.
+    /// Carrying it out adds at most that many nodes to the arena.
+    fn steps(&self) -> u64 {
+        match self {
+            Plan::Done(_) => 1,
+            Plan::Build(shape, kids) => {
+                let eta = match *shape {
+                    Shape::Use { eta } => u64::from(eta),
+                    Shape::Rebuild(_) | Shape::Same => 0,
+                };
+                // A `usize` fits `u64` on every supported target.
+                (1 + kids.len() as u64).saturating_add(eta)
+            }
+        }
+    }
+}
+
+/// A de Bruijn index, or a position inside a renaming, went past `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Overflow;
+
+/// Why planning a task stopped.
+#[derive(Debug)]
+enum Stop {
+    Error(ExpandError),
+    Overflow(Overflow),
+}
+
+impl From<Overflow> for Stop {
+    fn from(o: Overflow) -> Stop {
+        Stop::Overflow(o)
+    }
+}
+
 #[derive(Debug)]
 enum Frame {
     Visit(Task),
@@ -577,6 +747,9 @@ struct Renamings {
     index: HashMap<(u32, u32, RenId), RenId, KeyHasher>,
     /// Memo of [`Renamings::restrict`] for renamings it had to cut.
     restricted: HashMap<(RenId, u32), RenId, KeyHasher>,
+    /// The breakpoints walked by [`Renamings::apply`] and [`Renamings::restrict`]
+    /// since [`Renamings::take_steps`] last ran.
+    steps: u64,
 }
 
 impl Renamings {
@@ -591,7 +764,13 @@ impl Renamings {
             points: vec![unused],
             index: HashMap::default(),
             restricted: HashMap::default(),
+            steps: 0,
         }
+    }
+
+    /// The breakpoints walked since the last call, for the caller to charge.
+    fn take_steps(&mut self) -> u64 {
+        std::mem::take(&mut self.steps)
     }
 
     /// Drops every renaming but the identity.
@@ -607,16 +786,16 @@ impl Renamings {
 
     /// The renaming with a first breakpoint `gap` above 0, raising the shift by
     /// `delta`, followed by the breakpoints of `rest`.
-    fn cons(&mut self, gap: u32, delta: u32, rest: RenId) -> RenId {
+    fn cons(&mut self, gap: u32, delta: u32, rest: RenId) -> Result<RenId, Overflow> {
         debug_assert!(delta > 0, "a breakpoint must raise the shift");
         if let Some(&id) = self.index.get(&(gap, delta, rest)) {
-            return id;
+            return Ok(id);
         }
         let last = match self.get(rest) {
             None => gap,
             Some(p) => {
                 debug_assert!(p.gap > 0, "breakpoints must be distinct");
-                gap.checked_add(p.last).expect("de Bruijn index overflow")
+                gap.checked_add(p.last).ok_or(Overflow)?
             }
         };
         let id = RenId(u32::try_from(self.points.len()).expect("more than 2^32 renamings"));
@@ -627,42 +806,43 @@ impl Renamings {
             last,
         });
         self.index.insert((gap, delta, rest), id);
-        id
+        Ok(id)
     }
 
     /// `r(j)`. This walks the breakpoints at or below `j`.
-    fn apply(&self, r: RenId, j: u32) -> u32 {
+    fn apply(&mut self, r: RenId, j: u32) -> Result<u32, Overflow> {
         let (mut at, mut shift, mut r) = (0u32, 0u32, r);
         while let Some(p) = self.get(r) {
             at = at.saturating_add(p.gap);
             if at > j {
                 break;
             }
-            shift += p.delta;
+            self.steps += 1;
+            shift = shift.checked_add(p.delta).ok_or(Overflow)?;
             r = p.rest;
         }
-        j.checked_add(shift).expect("de Bruijn index overflow")
+        j.checked_add(shift).ok_or(Overflow)
     }
 
     /// The renaming under one more binder: `0 ↦ 0`, `j + 1 ↦ r(j) + 1`.
-    fn lift(&mut self, r: RenId) -> RenId {
+    fn lift(&mut self, r: RenId) -> Result<RenId, Overflow> {
         match self.get(r) {
-            None => r,
+            None => Ok(r),
             Some(p) => {
-                let gap = p.gap.checked_add(1).expect("de Bruijn index overflow");
+                let gap = p.gap.checked_add(1).ok_or(Overflow)?;
                 self.cons(gap, p.delta, p.rest)
             }
         }
     }
 
     /// `r` followed by shifting every index up by `by`.
-    fn after_shift(&mut self, r: RenId, by: u32) -> RenId {
+    fn after_shift(&mut self, r: RenId, by: u32) -> Result<RenId, Overflow> {
         if by == 0 {
-            return r;
+            return Ok(r);
         }
         match self.get(r) {
             Some(p) if p.gap == 0 => {
-                let delta = p.delta.checked_add(by).expect("de Bruijn index overflow");
+                let delta = p.delta.checked_add(by).ok_or(Overflow)?;
                 self.cons(0, delta, p.rest)
             }
             _ => self.cons(0, by, r),
@@ -680,7 +860,7 @@ impl Renamings {
     /// equal tasks get equal renamings.
     ///
     /// Cutting costs one step per breakpoint kept, and is memoised.
-    fn restrict(&mut self, r: RenId, depth: u32) -> RenId {
+    fn restrict(&mut self, r: RenId, depth: u32) -> Result<RenId, Overflow> {
         // The kept cells whose rest must be cut, with the depth left at each.
         let mut path: Vec<(RenId, u32, Point)> = vec![];
         let (mut cur, mut left) = (r, depth);
@@ -697,16 +877,17 @@ impl Renamings {
             if let Some(&done) = self.restricted.get(&(cur, left)) {
                 break done;
             }
+            self.steps += 1;
             path.push((cur, left, p));
             left -= p.gap;
             cur = p.rest;
         };
         let mut acc = tail;
         for (id, left, p) in path.into_iter().rev() {
-            acc = self.cons(p.gap, p.delta, acc);
+            acc = self.cons(p.gap, p.delta, acc)?;
             self.restricted.insert((id, left), acc);
         }
-        acc
+        Ok(acc)
     }
 }
 
@@ -745,14 +926,17 @@ impl SpineHeads {
     }
 }
 
-/// A memo of [`Arena::free_depth`], computed with an explicit stack.
+/// A memo of each node's free depth, computed with an explicit stack: one more
+/// than its largest free de Bruijn index, or 0 if it is closed. Unlike
+/// [`Arena::free_depth`] it is exact for a free `$4294967295`, whose free depth
+/// does not fit a `u32`.
 #[derive(Clone, Debug, Default)]
 struct FreeDepth {
-    memo: Vec<Option<u32>>,
+    memo: Vec<Option<u64>>,
 }
 
 impl FreeDepth {
-    fn depth(&mut self, arena: &Arena, root: TermId) -> u32 {
+    fn depth(&mut self, arena: &Arena, root: TermId) -> u64 {
         if self.memo.len() < arena.len() {
             self.memo.resize(arena.len(), None);
         }
@@ -776,7 +960,7 @@ impl FreeDepth {
             }
             let get = |c: TermId| self.memo[c.index()].expect("child computed first");
             let d = match node {
-                Term::Var(i) => i + 1,
+                Term::Var(i) => u64::from(i) + 1,
                 Term::Lam(b) => get(b).saturating_sub(1),
                 Term::Let(x, b) => get(x).max(get(b).saturating_sub(1)),
                 other => children(&other).into_iter().map(get).max().unwrap_or(0),

@@ -123,9 +123,7 @@ use dc_compress::{
 use dc_core::sexpr::MAX_PRINT_NODES;
 use dc_core::term::children;
 use dc_core::types::{check, infer};
-use dc_core::{
-    sexpr, Arena, ExpandError, Expander, LibDef, LibId, Scheme, Term, TermId, TypeError,
-};
+use dc_core::{sexpr, Arena, Expander, LibDef, LibId, Scheme, Term, TermId, TypeError};
 use dc_stitch::{to_expr, EncodeError, Expr, LibNames};
 use dc_surface::prelude::Prelude;
 use serde::{Deserialize, Serialize};
@@ -704,12 +702,8 @@ impl<'a> Library<'a> {
             })
             .collect();
         let expander = Expander::new(arena, &expandable).map_err(|err| DriverError::Library {
-            index: match err {
-                ExpandError::UnknownLib(LibId(l))
-                | ExpandError::ForwardReference { lib: LibId(l), .. }
-                | ExpandError::NotClosed { lib: LibId(l), .. }
-                | ExpandError::TooFewLambdas { lib: LibId(l), .. } => l as usize,
-            },
+            // Every error from checking libraries names one.
+            index: err.lib().map_or(0, |LibId(l)| l as usize),
             reason: err.to_string(),
         })?;
         let mut schemes: Vec<Scheme> = Vec::with_capacity(defs.len());

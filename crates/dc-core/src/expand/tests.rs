@@ -5,6 +5,7 @@ use crate::prim::Prim;
 use crate::sexpr;
 use crate::term::Term;
 
+mod limits;
 mod types;
 
 fn parse(arena: &mut Arena, src: &str) -> TermId {
@@ -1026,7 +1027,7 @@ fn interned(rs: &mut Renamings, points: &[(u32, u32)]) -> RenId {
     let mut r = IDENTITY;
     for (i, &(at, delta)) in points.iter().enumerate().rev() {
         let prev = if i == 0 { 0 } else { points[i - 1].0 };
-        r = rs.cons(at - prev, delta, r);
+        r = rs.cons(at - prev, delta, r).expect("small breakpoints");
     }
     r
 }
@@ -1045,16 +1046,16 @@ fn restrict_keeps_breakpoints_below_the_depth_only() {
     // Breakpoints at 0 and 2: cutting at 1 keeps the one at 0.
     let r = interned(&mut rs, &[(0, 1), (2, 1)]);
     let want = interned(&mut rs, &[(0, 1)]);
-    assert_eq!(rs.restrict(r, 1), want);
-    let cut = rs.restrict(r, 1);
-    assert_eq!(rs.apply(cut, 0), 1);
+    assert_eq!(rs.restrict(r, 1), Ok(want));
+    let cut = rs.restrict(r, 1).unwrap();
+    assert_eq!(rs.apply(cut, 0), Ok(1));
     // Breakpoints at 1 and 3: cutting at 3 keeps only the one at 1, so a term free
     // to depth 3 gets the same renaming as under a single breakpoint at 1.
     let r = interned(&mut rs, &[(1, 2), (3, 1)]);
     let want = interned(&mut rs, &[(1, 2)]);
-    assert_eq!(rs.restrict(r, 3), want);
-    assert_eq!(rs.restrict(r, 4), r);
-    assert_eq!(rs.restrict(r, 1), IDENTITY);
+    assert_eq!(rs.restrict(r, 3), Ok(want));
+    assert_eq!(rs.restrict(r, 4), Ok(r));
+    assert_eq!(rs.restrict(r, 1), Ok(IDENTITY));
 }
 
 proptest! {
@@ -1078,7 +1079,7 @@ proptest! {
             let pts = breakpoints(o);
             let r = interned(&mut rs, &pts);
             for &d in &depths {
-                rs.restrict(r, d);
+                rs.restrict(r, d).unwrap();
             }
         }
         let pts = breakpoints(&raw);
@@ -1086,13 +1087,14 @@ proptest! {
         for &d in &depths {
             let kept: Vec<(u32, u32)> = pts.iter().copied().filter(|&(at, _)| at < d).collect();
             let want = interned(&mut rs, &kept);
-            prop_assert_eq!(rs.restrict(r, d), want, "depth {} of {:?}", d, pts);
+            prop_assert_eq!(rs.restrict(r, d), Ok(want), "depth {} of {:?}", d, pts);
         }
         for j in 0..14 {
-            prop_assert_eq!(rs.apply(r, j), reference_apply(&pts, j));
+            prop_assert_eq!(rs.apply(r, j), Ok(reference_apply(&pts, j)));
         }
         let lifted: Vec<(u32, u32)> = pts.iter().map(|&(at, d)| (at + 1, d)).collect();
-        prop_assert_eq!(rs.lift(r), interned(&mut rs, &lifted));
+        let want = interned(&mut rs, &lifted);
+        prop_assert_eq!(rs.lift(r), Ok(want));
         let mut shifted = pts.clone();
         if by > 0 {
             match shifted.first_mut() {
@@ -1100,7 +1102,8 @@ proptest! {
                 _ => shifted.insert(0, (0, by)),
             }
         }
-        prop_assert_eq!(rs.after_shift(r, by), interned(&mut rs, &shifted));
+        let want = interned(&mut rs, &shifted);
+        prop_assert_eq!(rs.after_shift(r, by), Ok(want));
     }
 }
 
