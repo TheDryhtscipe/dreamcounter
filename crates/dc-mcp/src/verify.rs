@@ -57,18 +57,6 @@ pub const MAX_ERROR_LEN: usize = 2000;
 /// How many values of an output an error message shows.
 const SHOWN_VALUES: u64 = 40;
 
-/// Why a library entry does not expand. When an entry is written out in full,
-/// the "program" of [`ExpandError::TooLarge`] is the entry itself, so the reason
-/// names the entry.
-fn entry_reason(e: ExpandError) -> String {
-    match e {
-        ExpandError::TooLarge { lib: None, limit } => format!(
-            "the entry is too large to expand: written out in full it needs more than {limit} steps"
-        ),
-        _ => e.to_string(),
-    }
-}
-
 /// The run's library could not be loaded. The run's state is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadLibrary {
@@ -223,7 +211,7 @@ impl Verifier {
         // `entry` is the entry being written out when the error names no library.
         let bad_expansion = |e: ExpandError, entry: usize| BadLibrary {
             index: e.lib().map_or(entry, |LibId(l)| l as usize),
-            reason: entry_reason(e),
+            reason: e.to_string(),
         };
         let mut expander = Expander::new(&mut arena, &defs).map_err(|e| bad_expansion(e, 0))?;
         let mut repeated = Vec::with_capacity(defs.len());
@@ -593,23 +581,6 @@ mod tests {
             .unwrap();
         let good = v.references.last().unwrap().entry;
         (v.family, v.source, good)
-    }
-
-    #[test]
-    fn the_reason_for_an_entry_too_large_written_out_names_the_entry() {
-        let whole = ExpandError::TooLarge {
-            lib: None,
-            limit: 9,
-        };
-        assert_eq!(
-            entry_reason(whole),
-            "the entry is too large to expand: written out in full it needs more than 9 steps"
-        );
-        let body = ExpandError::TooLarge {
-            lib: Some(LibId(2)),
-            limit: 9,
-        };
-        assert_eq!(entry_reason(body), body.to_string());
     }
 
     #[test]

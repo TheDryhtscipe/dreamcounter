@@ -203,8 +203,10 @@ impl ExpandError {
 
 /// The step limit of [`Expander::new`] and [`expand`]: about four million steps.
 ///
-/// The module documentation says what a step is. Expansions of this size take
-/// about a second and add at most this many nodes to the arena.
+/// The module documentation says what a step is. An expansion that reaches the
+/// limit takes a second or two. It adds at most this many nodes to the arena. Its
+/// working tables, which are dropped when it ends, take memory in proportion to
+/// its steps as well.
 pub const DEFAULT_STEP_LIMIT: u64 = 1 << 22;
 
 /// Expands every library reference in `root`, using `libs` indexed by [`LibId`].
@@ -230,6 +232,9 @@ pub struct Expander {
     /// For each library: its arity and its body with every library use expanded.
     /// The parameters are free in the body: `#i` at depth 0 is `$(arity - 1 - i)`.
     bodies: Vec<(u32, TermId)>,
+    /// For each library: its whole expanded term, `λ^arity. body`. A reference with
+    /// no argument expands to it.
+    wholes: Vec<TermId>,
     /// The number of libraries, including those still being prepared.
     total: usize,
     memo: HashMap<Task, TermId, KeyHasher>,
@@ -264,6 +269,7 @@ impl Expander {
     ) -> Result<Expander, ExpandError> {
         let mut ex = Expander {
             bodies: Vec::with_capacity(libs.len()),
+            wholes: Vec::with_capacity(libs.len()),
             total: libs.len(),
             memo: HashMap::default(),
             sites: Vec::new(),
@@ -301,6 +307,7 @@ impl Expander {
                 }
             }
             ex.bodies.push((def.arity, body));
+            ex.wholes.push(expanded);
         }
         Ok(ex)
     }
@@ -509,6 +516,10 @@ impl Expander {
         }
         // The caller walked the spine to collect `args`: charge that walk.
         self.spent = self.spent.saturating_add(args.len() as u64);
+        if args.is_empty() {
+            // η-expanding a reference with no argument gives the library's term back.
+            return Ok(Plan::Done(self.wholes[idx]));
+        }
         let (arity, body) = self.bodies[idx];
         let k = arity as usize;
         let supplied = args.len().min(k);

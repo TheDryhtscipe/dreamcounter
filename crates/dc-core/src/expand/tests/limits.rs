@@ -274,35 +274,47 @@ fn steps_and_growth(a: &mut Arena, libs: &[LibDef], prog: TermId) -> (u64, u64) 
 #[test]
 fn eta_binders_are_charged_so_the_arena_grows_by_at_most_a_node_a_step() {
     let mut a = Arena::new();
-    // A library of 500 parameters that uses none: a bare reference to it is one
-    // task, and its expansion is 500 new lambdas.
-    let n = 500;
-    let mut term = a.int(7);
+    // `λ#0 ... #499. #0`: a use with one argument is a handful of tasks, and its
+    // expansion is 499 new lambdas around the argument.
+    let n = 500u32;
+    let mut term = a.var(n - 1);
     for _ in 0..n {
         term = a.lam(term);
     }
     let libs = [LibDef { arity: n, term }];
-    // The same lambdas over another body, so the expansion's nodes are new.
+    let lib = a.lib(LibId(0));
+    let five = a.int(5);
+    let prog = a.app(lib, five);
+    let (spent, grown) = steps_and_growth(&mut a, &libs, prog);
+    assert_eq!(grown, u64::from(n) - 1, "one node for each η binder");
+    assert!(grown <= spent, "{grown} nodes in {spent} steps");
+}
+
+#[test]
+fn a_bare_reference_is_the_prepared_library_in_one_step() {
+    // Small enough to check against substitution.
+    let mut a = Arena::new();
+    let libs = doubling_chain(&mut a, LET_BODY, 5);
+    let lib = a.lib(LibId(4));
+    let want = naive_expand(&mut a, &libs, lib);
+    assert_eq!(expand(&mut a, &libs, lib), Ok(want));
+    // The expansion of library 13 has more than 2^13 nodes, and it is already
+    // built: a reference with no argument must not walk it again.
+    let mut a = Arena::new();
+    let libs = doubling_chain(&mut a, LET_BODY, 14);
+    let lib = a.lib(LibId(13));
     let seven = a.int(7);
     let pair = a.prim(Prim::Pair);
-    let lib = a.lib(LibId(0));
     let prog = a.apps(pair, &[lib, seven]);
-    let mut other = a.int(8);
-    for _ in 0..n {
-        other = a.lam(other);
-    }
-    let libs8 = [LibDef {
-        arity: n,
-        term: other,
-    }];
-    for libs in [&libs, &libs8] {
-        let (spent, grown) = steps_and_growth(&mut a, libs, prog);
-        assert!(grown <= spent, "{grown} nodes in {spent} steps");
-    }
-    // The second library's expansion shares nothing with the arena.
-    let (spent, grown) = steps_and_growth(&mut a, &libs8, lib);
-    assert_eq!(grown, 0, "expanded once already");
-    assert!(spent >= u64::from(n));
+    let (spent, grown) = steps_and_growth(&mut a, &libs, prog);
+    assert!(spent <= 10, "{spent} steps for a bare reference");
+    assert!(grown <= 2, "{grown} nodes for a bare reference");
+    // A library of no parameters is its body.
+    check(
+        &[("(add 1 2)", 0)],
+        "(pair lib_0 lib_0)",
+        "(pair (add 1 2) (add 1 2))",
+    );
 }
 
 #[test]
