@@ -431,3 +431,73 @@ fn an_unfitted_cause_is_written_in_snake_case() {
         r#"["timed_out","not_measured",{"refused":"noise_unknown"}]"#
     );
 }
+
+#[test]
+fn improves_checks_exact_gaps_including_at_max_lambda() {
+    let zero = Lambda::ZERO;
+    let max = Lambda::new(MAX_LAMBDA).unwrap();
+    let mid = Lambda::new(500.0).unwrap();
+
+    // Equal cost: exact integer comparison, never lost to f64 ULP at MAX_LAMBDA.
+    assert!(improves(50_000, 14, 49_999, 14, max));
+    assert!(!improves(50_000, 14, 50_000, 14, max));
+    assert!(!improves(50_000, 14, 50_001, 14, max));
+    assert!(improves(
+        u128::from(u64::MAX) + 100,
+        10,
+        u128::from(u64::MAX) + 99,
+        10,
+        max
+    ));
+
+    // At lambda = 0, cost does not matter.
+    assert!(improves(10_000, 3, 9_999, 9, zero));
+    assert!(!improves(10_000, 9, 10_000, 3, zero));
+
+    // At MAX_LAMBDA, a cost improvement of 1 outweighs any u64 DL increase;
+    // a cost regression of 1 cannot be overcome by any u64 DL decrease.
+    assert!(improves(1_000, 14, 1_000_000_000, 13, max));
+    assert!(improves(0, 14, u128::from(u64::MAX), 13, max));
+    assert!(!improves(0, 14, u128::from(u64::MAX) + 1, 13, max));
+    assert!(!improves(1_000_000_000, 14, 0, 15, max));
+    assert!(!improves(u128::from(u64::MAX), 14, 0, 15, max));
+    assert!(!improves(u128::from(u64::MAX) + 1, 14, 0, 15, max));
+    assert!(improves(u128::from(u64::MAX) + 2, 14, 0, 15, max));
+
+    // Exact precision above 2^53 (where f64 rounding would lose +1).
+    let two_53 = Lambda::new((1u64 << 53) as f64).unwrap();
+    assert!(improves((1u128 << 53) + 1, 0, 0, 1, two_53));
+    assert!(!improves(1u128 << 53, 0, 0, 1, two_53));
+    assert!(improves(0, 1, (1u128 << 53) - 1, 0, two_53));
+    assert!(!improves(0, 1, 1u128 << 53, 0, two_53));
+
+    // Subnormal lambda: 0 < lambda < 1.
+    let subnormal = Lambda::new(f64::from_bits(1)).unwrap();
+    assert!(!improves(0, 1, 1, 0, subnormal));
+    assert!(improves(0, 1, 0, 0, subnormal));
+    assert!(improves(1, 0, 0, 1, subnormal));
+
+    // select and rank agree with improves at fractional lambda and at MAX_LAMBDA with u64::MAX.
+    let frac = 100.0 / 3.0;
+    let frac_members = [
+        fitted(405, GrowthClass::Quadratic),
+        fitted(505, GrowthClass::Linear),
+    ];
+    assert!(improves(405, 5, 505, 2, Lambda::new(frac).unwrap()));
+    assert_eq!(select(&frac_members, frac).unwrap().unwrap().index, 1);
+    assert_eq!(rank(&frac_members, frac).unwrap(), vec![1, 0]);
+
+    let max_members = [
+        fitted(0, GrowthClass::Log),
+        fitted(u64::MAX, GrowthClass::Constant),
+    ];
+    assert!(improves(0, 1, u128::from(u64::MAX), 0, max));
+    assert_eq!(select(&max_members, MAX_LAMBDA).unwrap().unwrap().index, 1);
+    assert_eq!(rank(&max_members, MAX_LAMBDA).unwrap(), vec![1, 0]);
+
+    // Intermediate lambda trades off DL against lambda * delta_C.
+    assert!(improves(10_000, 4, 10_499, 3, mid));
+    assert!(!improves(10_000, 4, 10_500, 3, mid));
+    assert!(improves(10_000, 3, 9_499, 4, mid));
+    assert!(!improves(10_000, 3, 9_500, 4, mid));
+}
