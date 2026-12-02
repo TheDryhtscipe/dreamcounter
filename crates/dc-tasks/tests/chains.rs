@@ -1,8 +1,9 @@
 //! The chain family (bead dreamcounter-4593ae) through the whole pipeline:
 //! each variant is a valid family, its fuel plan is made from the naive
 //! reference, and estimator C puts the naive reference in `n²`. The good
-//! references are `n log² n`, a class C does not have; what C says of them
-//! is printed and checked in [`check_variant`].
+//! references are `n log² n` with a lower-order `n log n` term above C's
+//! default ratio at `n = 16`; what C says of them is printed and checked in
+//! [`check_variant`].
 //!
 //! The gate: the naive and good references pass every example. The good
 //! reference passes each gate input within two thirds of the gate's fuel,
@@ -50,16 +51,16 @@ fn check_variant(v: Variant) {
         SeedsRefused::AtMost(0),
     );
     assert!(naive_named, "C does not name n^2 for {}", v.naive());
-    // C has no n log^2 n class. Between n log n and n^2 it names n log n,
-    // or refuses; check_class fails if it names any other class. Measured:
-    // it finds no fit on the medians, and each seed alone is too noisy.
+    // The good references are n log² n, with an n log n lower-order term
+    // about 1.7× the main term at n = 16 (above ρ = 1), so C refuses them
+    // under its default ratio; check_class fails if it names any other class.
     check_class(
         &family,
         &mut arena,
         chains::SOURCE,
         &plan,
         v.good(),
-        GrowthClass::NLogN,
+        GrowthClass::NLog2N,
         SeedsRefused::Any,
     );
 }

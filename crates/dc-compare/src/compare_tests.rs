@@ -338,12 +338,13 @@ fn class_ranks_follow_d27() {
     assert_eq!(class_rank(CostClass::Constant), 0);
     assert_eq!(class_rank(CostClass::Linear), 2);
     assert_eq!(class_rank(CostClass::NLogN), 3);
-    assert_eq!(class_rank(CostClass::Quadratic), 4);
-    assert_eq!(class_rank(CostClass::Exponential), 6);
+    assert_eq!(class_rank(CostClass::NLog2N), 4);
+    assert_eq!(class_rank(CostClass::Quadratic), 5);
+    assert_eq!(class_rank(CostClass::Exponential), 7);
 }
 
 #[test]
-fn the_cheap_rate_counts_only_fitted_classes_up_to_n_log_n() {
+fn the_cheap_rate_counts_only_fitted_classes_up_to_n_log2_n() {
     let dir = tempfile::tempdir().unwrap();
     let class = |c: &str| json!({"verdict": {"class": c}});
     let mut pairs = Vec::new();
@@ -355,13 +356,16 @@ fn the_cheap_rate_counts_only_fitted_classes_up_to_n_log_n() {
         ];
         let its = vec![(0, rows.clone()), (1, rows.clone()), (2, rows)];
         // Iterations 1 and 2: the test arm has k cheap programs in each
-        // (classes n log n and n), the control 1. The rest are n², too
-        // noisy, not fitted (a timeout), refused by the sweep, or
+        // (classes n log² n, n log n and n), the control 1. The rest are n²,
+        // too noisy, not fitted (a timeout), refused by the sweep, or
         // incorrect: none is cheap.
         let groups = |cheap: u64| -> Vec<(u64, Value)> {
-            let mut g = vec![(1, class("n log n"))];
+            let mut g = vec![(1, class("n log^2 n"))];
             if cheap > 1 {
-                g.push((cheap - 1, class("n")));
+                g.push((1, class("n log n")));
+            }
+            if cheap > 2 {
+                g.push((cheap - 2, class("n")));
             }
             let rest = 6 - cheap;
             let fill = [
@@ -435,7 +439,7 @@ fn the_cheap_rate_counts_only_fitted_classes_up_to_n_log_n() {
                 .starts_with("share of passed programs with a class worse than n")
         })
         .unwrap();
-    // Pair 1's control, in each counted iteration: the n log n program and
+    // Pair 1's control, in each counted iteration: the n log² n program and
     // the one n² program are worse than n; the 4 without a fitted class do
     // not count either way.
     assert_eq!(worse.pairs[0].control, Some(4.0 / 12.0));

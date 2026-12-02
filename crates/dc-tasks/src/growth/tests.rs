@@ -823,11 +823,12 @@ const EXP_SIZES: [u64; 6] = [10, 20, 30, 40, 50, 60];
 
 #[test]
 fn c_names_the_class_of_each_exact_series() {
-    let cases: [ClassCase; 6] = [
+    let cases: [ClassCase; 7] = [
         (GrowthClass::Constant, |_| 7),
         (GrowthClass::Log, |n| 1000 * log2(n)),
         (GrowthClass::Linear, |n| 3 * n),
         (GrowthClass::NLogN, |n| n * log2(n)),
+        (GrowthClass::NLog2N, |n| n * log2(n) * log2(n)),
         (GrowthClass::Quadratic, |n| n * n),
         (GrowthClass::Cubic, |n| n * n * n),
     ];
@@ -878,6 +879,9 @@ fn c_names_classes_with_a_lower_order_term() {
         // In natural logarithms this is n ln n + 4 ln 2 · n, a lower-order
         // term as large as the main term at n = 16 (ρ = 1).
         (GrowthClass::NLogN, |n| n * log2(n) + 4 * n),
+        (GrowthClass::NLog2N, |n| {
+            n * log2(n) * log2(n) + 4 * n * log2(n)
+        }),
         (GrowthClass::Quadratic, |n| n * n / 4 + 3 * n),
         (GrowthClass::Cubic, |n| n * n * n + 7 * n * n),
     ] {
@@ -886,17 +890,23 @@ fn c_names_classes_with_a_lower_order_term() {
         let k = fit.candidates[class as usize];
         assert!(k.misfit < 1e-3, "{k:?}");
     }
-    // Without the lower-order term the same series is refused: the term is
-    // what names it.
+    // Without the lower-order term (and without constant offset) the same
+    // series is refused: the term is what names it.
     let one_term = ClassSelect {
         lower_order_ratio: 0.0,
+        constant_offset_ratio: 0.0,
         ..c_with(NoiseModel::Exact)
     };
     let fit = one_term
         .fit(&default_sweep(|n| n * log2(n) + 4 * n))
         .expect("fits");
     assert_eq!(fit.verdict, ClassVerdict::NoFit, "{fit:?}");
-    assert!(fit.candidates.iter().all(|k| k.r == 0.0), "{fit:?}");
+    assert!(
+        fit.candidates
+            .iter()
+            .all(|k| k.r == 0.0 && k.constant_ratio == 0.0),
+        "{fit:?}"
+    );
 }
 
 #[test]
@@ -1013,6 +1023,7 @@ fn c_misfit_is_the_half_range_and_ln_c_the_midpoint() {
     // ln(3 + 5/n), which falls with n.
     let one_term = ClassSelect {
         lower_order_ratio: 0.0,
+        constant_offset_ratio: 0.0,
         ..c_with(NoiseModel::Exact)
     };
     let fit = one_term.fit(&default_sweep(|n| 3 * n + 5)).expect("fits");
@@ -1721,10 +1732,10 @@ proptest! {
         ).expect("valid");
         let fit = c_seeded(&sweep);
         prop_assert!(fit.noise_margin.is_finite());
-        prop_assert!(fit
-            .candidates
-            .iter()
-            .all(|k| k.misfit.is_finite() && k.ln_c.is_finite() && k.r.is_finite()));
+        prop_assert!(fit.candidates.iter().all(|k| k.misfit.is_finite()
+            && k.ln_c.is_finite()
+            && k.r.is_finite()
+            && k.constant_ratio.is_finite()));
         // Recompute each class's residuals from the medians here.
         let meds: Vec<f64> = sweep.medians().iter().map(|&(_, m)| (m as f64).ln()).collect();
         let defaults = ClassSelect::default();
@@ -1743,12 +1754,66 @@ proptest! {
                     None => 0.0,
                 })
                 .collect();
-            check_against_scan(&base, &h, defaults.lower_order_ratio, k.r)?;
-            let d: Vec<f64> = base.iter().zip(&h).map(|(b, h)| b - (1.0 + k.r * h).ln()).collect();
-            let hi = d.iter().copied().fold(f64::MIN, f64::max);
-            let lo = d.iter().copied().fold(f64::MAX, f64::min);
-            prop_assert!((k.misfit - (hi - lo) / 2.0).abs() < 1e-9);
-            prop_assert!((k.ln_c - (hi + lo) / 2.0).abs() < 1e-9);
+            let r_std = minimax_r(&base, &h, defaults.lower_order_ratio);
+            check_against_scan(&base, &h, defaults.lower_order_ratio, r_std)?;
+            let d_std: Vec<f64> = base.iter().zip(&h).map(|(b, h)| b - (1.0 + r_std * h).ln()).collect();
+            let (ln_c_std, misfit_std) = midpoint_and_half_range(&d_std);
+            prop_assert!(k.misfit <= misfit_std + 1e-12);
+            let allows_const = !matches!(
+                class,
+                GrowthClass::Constant | GrowthClass::Log | GrowthClass::Exponential
+            );
+            if allows_const {
+                let top_ln = class.ln_f(DEFAULT_SIZES[DEFAULT_SIZES.len() - 1]);
+                let deltas: Vec<f64> = DEFAULT_SIZES
+                    .iter()
+                    .map(|&n| top_ln - class.ln_f(n))
+                    .collect();
+                let w_lo = if *class == GrowthClass::Linear {
+                    (defaults.lower_order_ratio * DEFAULT_SIZES[0] as f64
+                        / DEFAULT_SIZES[DEFAULT_SIZES.len() - 1] as f64)
+                        .min(defaults.constant_offset_ratio)
+                } else {
+                    0.0
+                };
+                // Check optimality unconditionally (both when constant_ratio won
+                // and when the lower-order model won), over both linear and
+                // small log-spaced w values.
+                for j in 0..=200 {
+                    let w = w_lo
+                        + (defaults.constant_offset_ratio - w_lo) * (f64::from(j) / 200.0);
+                    let m = midpoint_and_half_range(&constant_offset_residuals(&base, &deltas, w)).1;
+                    prop_assert!(k.misfit <= m + 1e-12, "w={w}: {} vs {}", k.misfit, m);
+                }
+                for exp in -6..=-1 {
+                    let w = 10f64.powi(exp);
+                    if w >= w_lo && w <= defaults.constant_offset_ratio {
+                        let m =
+                            midpoint_and_half_range(&constant_offset_residuals(&base, &deltas, w)).1;
+                        prop_assert!(k.misfit <= m + 1e-12, "w={w}: {} vs {}", k.misfit, m);
+                    }
+                }
+            }
+            if k.constant_ratio == 0.0 {
+                prop_assert!((k.r - r_std).abs() < 1e-12);
+                prop_assert!((k.misfit - misfit_std).abs() < 1e-9);
+                prop_assert!((k.ln_c - ln_c_std).abs() < 1e-9);
+            } else {
+                prop_assert!(allows_const);
+                prop_assert_eq!(k.r, 0.0);
+                prop_assert!(
+                    k.constant_ratio >= 0.0 && k.constant_ratio <= defaults.constant_offset_ratio
+                );
+                let top_ln = class.ln_f(DEFAULT_SIZES[DEFAULT_SIZES.len() - 1]);
+                let deltas: Vec<f64> = DEFAULT_SIZES
+                    .iter()
+                    .map(|&n| top_ln - class.ln_f(n))
+                    .collect();
+                let d: Vec<f64> = constant_offset_residuals(&base, &deltas, k.constant_ratio);
+                let (ln_c_c, misfit_c) = midpoint_and_half_range(&d);
+                prop_assert!((k.misfit - misfit_c).abs() < 1e-9);
+                prop_assert!((k.ln_c - ln_c_c).abs() < 1e-9);
+            }
         }
         // Recompute the noise: the largest standard error of a median over
         // the window, from the seeds' ln steps.
@@ -1949,4 +2014,116 @@ fn c_fits_the_lower_median_of_the_centred_counts() {
             b.misfit
         );
     }
+}
+
+#[test]
+fn c_names_programs_with_a_large_constant_setup_cost() {
+    // Fixed-capacity segment/Fenwick tree chain programs pay a large
+    // input-independent setup cost (e.g. array_tabulate 16384 / 32768) plus
+    // n log n (position-CDQ with fixed-depth tree) or n (value-CDQ over
+    // 0..16384).
+    let sizes = [16, 32, 64, 128, 256, 512];
+    let cdq = Sweep::from_fn(&sizes, |n| 180_000 + 450 * n * log2(n)).expect("valid");
+    assert_eq!(
+        c(&cdq).verdict,
+        ClassVerdict::Class(GrowthClass::NLogN),
+        "{:?}",
+        c(&cdq)
+    );
+    let value_cdq = Sweep::from_fn(&sizes, |n| 131_000 + 6_400 * n).expect("valid");
+    assert_eq!(
+        c(&value_cdq).verdict,
+        ClassVerdict::Class(GrowthClass::Linear),
+        "{:?}",
+        c(&value_cdq)
+    );
+    // A constant program is still named Constant, never shadowed by the
+    // constant-offset model of faster-growing classes.
+    let constant = Sweep::from_fn(&sizes, |_| 180_000).expect("valid");
+    assert_eq!(
+        c(&constant).verdict,
+        ClassVerdict::Class(GrowthClass::Constant),
+        "{:?}",
+        c(&constant)
+    );
+    // An n log^2 n program with a large constant setup cost is also named.
+    let nlog2_cdq =
+        Sweep::from_fn(&sizes, |n| 180_000 + 200 * n * log2(n) * log2(n)).expect("valid");
+    assert_eq!(
+        c(&nlog2_cdq).verdict,
+        ClassVerdict::Class(GrowthClass::NLog2N),
+        "{:?}",
+        c(&nlog2_cdq)
+    );
+    // Disabling constant_offset_ratio refuses the fixed-setup program.
+    let no_offset = ClassSelect {
+        constant_offset_ratio: 0.0,
+        ..c_with(NoiseModel::Exact)
+    };
+    assert_eq!(
+        no_offset.fit(&cdq).expect("fits").verdict,
+        ClassVerdict::NoFit
+    );
+    // Invalid constant_offset_ratio is rejected.
+    for bad in [-0.1, f64::NAN, f64::INFINITY] {
+        let est = ClassSelect {
+            constant_offset_ratio: bad,
+            ..c_with(NoiseModel::Exact)
+        };
+        assert_eq!(
+            est.fit(&cdq),
+            Err(GrowthError::BadParameter {
+                name: "constant_offset_ratio",
+            })
+        );
+    }
+    // Large n where 2^n overflows f64 does not produce NonFinite in the
+    // constant-setup model.
+    let huge = Sweep::from_fn(&[256, 512, 1024, 2048, 4096], |n| {
+        500_000 + 100 * n * log2(n)
+    })
+    .expect("valid");
+    assert_eq!(
+        c(&huge).verdict,
+        ClassVerdict::Class(GrowthClass::NLogN),
+        "{:?}",
+        c(&huge)
+    );
+    // A single-point jump at n_max must never be classified as Exponential
+    // (2^n does not use the constant-setup model).
+    let step_jump =
+        Sweep::from_fn(&sizes, |n| if n == 512 { 1_500 } else { 1_000 }).expect("valid");
+    assert_eq!(
+        c(&step_jump).verdict,
+        ClassVerdict::NoFit,
+        "{:?}",
+        c(&step_jump)
+    );
+    // At the default boundary c0 = 1.0 * c * f(n_max), exact n log n and
+    // n log^2 n series remain cleanly separated from neighbouring classes
+    // (no zero-noise TooNoisy collision).
+    let top_nlogn = 512 * log2(512);
+    let edge_nlogn = Sweep::from_fn(&sizes, |n| 1_000 * (top_nlogn + n * log2(n))).expect("valid");
+    assert_eq!(
+        c(&edge_nlogn).verdict,
+        ClassVerdict::Class(GrowthClass::NLogN),
+        "{:?}",
+        c(&edge_nlogn)
+    );
+    let top_nlog2n = 512 * log2(512) * log2(512);
+    let edge_nlog2n =
+        Sweep::from_fn(&sizes, |n| 100 * (top_nlog2n + n * log2(n) * log2(n))).expect("valid");
+    assert_eq!(
+        c(&edge_nlog2n).verdict,
+        ClassVerdict::Class(GrowthClass::NLog2N),
+        "{:?}",
+        c(&edge_nlog2n)
+    );
+    // Small linear offsets inside lower_order_term's range [0, ρ · n_min]
+    // stay in `r` with `constant_ratio = 0`, never flipping on 1-ULP ties.
+    let small_lin =
+        Sweep::from_fn(&[15, 30, 60, 120, 240, 480, 960], |n| 10 * (n + 12)).expect("valid");
+    let lin_fit = c(&small_lin).candidates[GrowthClass::Linear as usize];
+    assert_eq!(lin_fit.constant_ratio, 0.0, "{lin_fit:?}");
+    assert!((lin_fit.r - 12.0).abs() < 1e-9, "{lin_fit:?}");
 }

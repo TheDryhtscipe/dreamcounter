@@ -404,11 +404,11 @@ fn the_report_gives_each_members_cost_and_cause_and_the_lambda_zero_selection() 
     assert_eq!((t.selected, t.baseline), (Some(0), Some(1)));
     assert_eq!(
         t.members.iter().map(|m| m.c).collect::<Vec<_>>(),
-        vec![Some(2), Some(4)]
+        vec![Some(2), Some(5)]
     );
 
     // In u, log n is fitted (C 1); the refused and unmeasured members get 2;
-    // the timed-out member gets 8. The fitted one is selected; λ = 0 takes
+    // the timed-out member gets 9. The fitted one is selected; λ = 0 takes
     // the shortest, the timed-out one.
     let u = &report.tasks["u"];
     assert_eq!(
@@ -423,7 +423,7 @@ fn the_report_gives_each_members_cost_and_cause_and_the_lambda_zero_selection() 
             (Some(1), None),
             (Some(2), Some(Unfitted::Refused(Refusal::TooNoisy))),
             (Some(2), Some(Unfitted::NotMeasured)),
-            (Some(8), Some(Unfitted::TimedOut)),
+            (Some(9), Some(Unfitted::TimedOut)),
         ]
     );
     assert_eq!((u.selected, u.baseline), (Some(0), Some(3)));
@@ -442,7 +442,7 @@ fn the_report_gives_each_members_cost_and_cause_and_the_lambda_zero_selection() 
     );
 
     assert_eq!(report.total_cost, 2 + 1);
-    assert_eq!(report.baseline_total_cost, 4 + 8);
+    assert_eq!(report.baseline_total_cost, 5 + 9);
     assert_eq!(report.changed, 2);
 }
 
@@ -477,7 +477,7 @@ fn members_carry_their_growth_by_position_in_the_frontier() {
     let t = &out.report.selection.unwrap().tasks["t"];
     assert_eq!(
         t.members.iter().map(|m| m.c).collect::<Vec<_>>(),
-        vec![Some(0), Some(5)]
+        vec![Some(0), Some(6)]
     );
 }
 

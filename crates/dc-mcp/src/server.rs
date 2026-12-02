@@ -151,9 +151,9 @@ pub struct CreateRun {
     /// λ of the cost-aware objective J(L) = DL(L) + Σ_t min_p [DL(p | L) +
     /// λ·C(p)] (decisions D4 and D27). When an iteration ends, each task's
     /// frontier is ranked by DL(p | L) + λ·C(p), where C(p) is the rank of
-    /// the program's growth class (1 is 0, log n 1, n 2, n log n 3, n² 4,
-    /// n³ 5, 2ⁿ 6), a program with no class gets the largest in its task
-    /// plus 1 (7 if none has one), and one that timed out gets 8. A program
+    /// the program's growth class (1 is 0, log n 1, n 2, n log n 3,
+    /// n log² n 4, n² 5, n³ 6, 2ⁿ 7), a program with no class gets the largest
+    /// in its task plus 1 (8 if none has one), and one that timed out gets 9. A program
     /// found to give a wrong output on a generated input is not a solution:
     /// at λ above 0 it ranks last, and it is never selected. At λ above 0
     /// the first member is the one selected, if any member is a solution,

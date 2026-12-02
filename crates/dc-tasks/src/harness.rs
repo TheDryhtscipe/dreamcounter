@@ -709,6 +709,26 @@ impl FuelPlan {
         }
     }
 
+    /// Raises each size's fuel to at least `min_fuel`, capped by the plan's
+    /// maximum per-size fuel (and therefore by the global cap), preserving
+    /// non-decreasing order when the input plan is non-decreasing.
+    ///
+    /// Used for gated families whose descriptions state a maximum input size
+    /// (such as `chains` and `dominance`): fast programs often allocate
+    /// fixed-capacity arrays up to that bound, paying a constant setup cost
+    /// that passes `check_examples` (`DEFAULT_EXAMPLE_FUEL`) and the gate but
+    /// exceeds `10 × naive(n)` at the smallest sweep sizes.
+    pub fn with_floor(mut self, min_fuel: u64) -> Self {
+        let top = self.sizes.iter().map(|s| s.fuel).max().unwrap_or(0);
+        let floor = min_fuel.min(top);
+        for s in &mut self.sizes {
+            if s.fuel < floor {
+                s.fuel = floor;
+            }
+        }
+        self
+    }
+
     /// The sizes and their fuel, in the family's order.
     pub fn sizes(&self) -> &[SizeFuel] {
         &self.sizes
