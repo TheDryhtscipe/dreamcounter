@@ -24,12 +24,16 @@ fi
 
 logs=$(mktemp -d)
 pids=()
-# A gate that ends early stops its shards. Each shard is the leader of a
-# process group of its own (setsid), so that its cargo and its test
-# binaries stop with it.
+# A gate that ends early stops the shards that have not ended. Each shard
+# is the leader of a process group of its own (setsid), so that its cargo
+# and its test binaries stop with it. To stop the gate, send it SIGINT,
+# SIGTERM or SIGHUP. SIGKILL leaves the shards running, as does a signal to
+# the gate's process group alone.
 stop_shards() {
     for pid in "${pids[@]}"; do
-        kill -- "-$pid" 2>/dev/null || true
+        if [[ -n "$pid" ]]; then
+            kill -- "-$pid" 2>/dev/null || true
+        fi
     done
     rm -rf "$logs"
 }
@@ -46,6 +50,8 @@ for i in "${!shards[@]}"; do
     shard="${shards[$i]}"
     status=0
     wait "${pids[$i]}" || status=$?
+    # It has ended: its process id may now be another process's.
+    pids[i]=""
     echo "==== shard $shard: exit status $status ===="
     cat "$logs/$shard"
     if [[ "$status" -ne 0 ]]; then
