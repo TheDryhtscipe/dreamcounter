@@ -43,6 +43,11 @@ impl Client {
         Client::start_with(dir, &["--namer", run], Stdio::null())
     }
 
+    /// Starts a proposer's server for `run` in `dir`, in abstractor mode.
+    fn start_abstractor(dir: &Path, run: &str) -> Client {
+        Client::start_with(dir, &["--abstractor", run], Stdio::null())
+    }
+
     /// Starts the server on `dir` with `args` after the state directory.
     fn start_with(dir: &Path, args: &[&str], stderr: Stdio) -> Client {
         Client::start_binary(Path::new(env!("CARGO_BIN_EXE_dc-mcp")), dir, args, stderr)
@@ -278,7 +283,7 @@ fn a_run_survives_a_kill_in_the_middle_of_an_iteration() {
     assert_eq!(before["tasks"][1]["frontier_size"], 0);
     assert_eq!(
         before["log_counts"],
-        json!({ "compression": 2, "note": 1, "recovery": 0 })
+        json!({ "compression": 2, "note": 1, "recovery": 0, "abstraction": 0 })
     );
 
     client.kill();
@@ -1455,6 +1460,8 @@ fn a_proposer_server_needs_a_run_that_exists() {
         ("--proposer", "Not A Run"),
         ("--namer", "nosuch"),
         ("--namer", "Not A Run"),
+        ("--abstractor", "nosuch"),
+        ("--abstractor", "Not A Run"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_dc-mcp"))
             .arg("--state-dir")
@@ -1471,7 +1478,10 @@ fn a_proposer_server_needs_a_run_that_exists() {
     for mode in [
         &["--proposer"][..],
         &["--namer"],
+        &["--abstractor"],
         &["--proposer", "r1", "--namer", "r1"],
+        &["--proposer", "r1", "--abstractor", "r1"],
+        &["--namer", "r1", "--abstractor", "r1"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_dc-mcp"))
             .arg("--state-dir")
@@ -2443,4 +2453,280 @@ fn d40_prefer_efficient_it0_slots_and_skip_gate() {
         json!(1),
         "naive passes without gate, wrong still fails: {t0}"
     );
+}
+
+/// Dedicated `--abstractor <run>` server lockdown and end-to-end pull-based
+/// LLM abstraction workflow through the real `dc-mcp` binary (decision D44).
+#[test]
+fn abstractor_server_lockdown_and_end_to_end_refactoring_workflow() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    let tasks = ["collapse/merge", "collapse/cancel"];
+
+    // Stitch settings are refused when llm_abstractions has run_stitch off.
+    let bad = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "bad-stitch",
+                "seed": 1,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks,
+                "stitch_iterations": 2,
+                "llm_abstractions": { "rounds": 1, "max_proposals": 3, "min_tasks": 2 }
+            }),
+        )
+        .unwrap_err();
+    assert!(bad.contains("run_stitch"), "{bad}");
+
+    // Create baseline Stitch run and an LLM-abstractions run compared_with it.
+    operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "stitch-arm",
+                "seed": 5,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "tasks": tasks
+            }),
+        )
+        .unwrap();
+    let created = operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "llm-arm",
+                "seed": 5,
+                "proposals_per_task": 1,
+                "frontier_size": 2,
+                "autodoc": true,
+                "compared_with": "stitch-arm",
+                "llm_abstractions": { "rounds": 1, "max_proposals": 3, "min_tasks": 2, "run_stitch": false }
+            }),
+        )
+        .unwrap();
+    assert!(created["stitch"].is_null(), "{created}");
+    assert_eq!(created["abstractions_pending"], 0);
+    assert_eq!(created["log_counts"]["abstraction"], 0);
+    assert_eq!(
+        created["llm_abstractions"],
+        json!({ "rounds": 1, "max_proposals": 3, "min_tasks": 2, "run_stitch": false })
+    );
+
+    // Locked-down --abstractor server exposes ONLY the two abstractor tools.
+    let mut abstractor = Client::start_abstractor(dir.path(), "llm-arm");
+    let listed = abstractor.request("tools/list", json!({}));
+    let mut names: Vec<&str> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["dc_next_abstraction_job", "dc_submit_abstractions"]);
+
+    for forbidden in [
+        "dc_next_batch",
+        "dc_submit",
+        "dc_next_naming_job",
+        "dc_submit_naming",
+        "dc_run_status",
+        "dc_list_runs",
+    ] {
+        let resp =
+            abstractor.raw_request("tools/call", json!({ "name": forbidden, "arguments": {} }));
+        assert!(
+            resp.get("error").is_some(),
+            "abstractor server must refuse {forbidden}: {resp}"
+        );
+    }
+
+    // Fill iteration 0 via proposer server.
+    let store = Store::open(dir.path()).unwrap();
+    let run = RunId::new("llm-arm").unwrap();
+    let mut proposer = Client::start_proposer(dir.path(), "llm-arm");
+    for i in 0..tasks.len() {
+        let worker = format!("p-{i}");
+        let got = proposer
+            .call("dc_next_batch", json!({ "worker": worker }))
+            .unwrap();
+        let batch = got["batch"]["batch"].as_u64().unwrap();
+        let task = store
+            .state(&run)
+            .unwrap()
+            .batch(batch)
+            .unwrap()
+            .task
+            .clone();
+        proposer
+            .call(
+                "dc_submit",
+                json!({
+                    "worker": worker,
+                    "batch": batch,
+                    "token": got["batch"]["token"],
+                    "programs": [solves(&task)]
+                }),
+            )
+            .unwrap();
+    }
+    wait_for_checks(&mut operator, &mut proposer, "llm-arm");
+
+    // Finish iteration 0: Stitch is off; abstractions_pending becomes 1.
+    let finished = operator
+        .call("dc_finish_iteration", json!({ "run": "llm-arm" }))
+        .unwrap();
+    assert_eq!(finished["compression"], "off");
+    assert_eq!(finished["new_abstractions"], 0);
+    assert_eq!(finished["status"]["abstractions_pending"], 1);
+    assert_eq!(finished["status"]["library_size"], 0);
+
+    // Proposer and namer wait while abstractions_pending == 1.
+    let batch_wait = proposer
+        .call("dc_next_batch", json!({ "worker": "p-wait" }))
+        .unwrap();
+    assert!(batch_wait["batch"].is_null());
+    assert_eq!(batch_wait["wait"]["abstractions_pending"], 1);
+
+    let mut namer = Client::start_namer(dir.path(), "llm-arm");
+    let name_wait = namer
+        .call("dc_next_naming_job", json!({ "worker": "n-wait" }))
+        .unwrap();
+    assert!(name_wait["job"].is_null());
+    assert_eq!(name_wait["wait"]["abstractions_pending"], 1);
+
+    // Abstractor pulls job 0 and submits a real higher-order abstraction + refactorings.
+    let got_abs = abstractor
+        .call("dc_next_abstraction_job", json!({ "worker": "abs-0" }))
+        .unwrap();
+    let job_id = got_abs["job"]["job"].as_u64().unwrap();
+    let token = got_abs["job"]["token"].as_str().unwrap().to_owned();
+    let prompt = got_abs["job"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("task_0") && prompt.contains("task_1"));
+    assert!(!prompt.contains("collapse/merge") && !prompt.contains("collapse/cancel"));
+
+    let job_tasks = store
+        .state(&run)
+        .unwrap()
+        .abstraction_job(job_id)
+        .unwrap()
+        .tasks
+        .clone();
+    let label_for = |real: &str| {
+        let idx = job_tasks.iter().position(|t| t == real).unwrap();
+        format!("task_{idx}")
+    };
+
+    let abs_code = "\
+let collapse_stack redex replace xs =
+  let push st x =
+    bfix (length st + 2)
+      (fun self (st, x) ->
+        match st with
+        | [] -> [x]
+        | t :: rest ->
+          if redex t x then
+            match replace t x with
+            | [] -> rest
+            | y :: _ -> self (rest, y)
+          else x :: st)
+      (st, x) in
+  reverse (foldl push [] xs)
+";
+    let receipt = abstractor
+        .call(
+            "dc_submit_abstractions",
+            json!({
+                "worker": "abs-0",
+                "job": job_id,
+                "token": token,
+                "abstractions": [{ "name": "collapse_stack", "code": abs_code }],
+                "programs": [
+                    {
+                        "task": label_for("collapse/merge"),
+                        "code": "let solve xs = collapse_stack (fun x y -> x = y) (fun x y -> [x + 1]) xs"
+                    },
+                    {
+                        "task": label_for("collapse/cancel"),
+                        "code": "let solve xs = collapse_stack (fun x y -> x + y = 0) (fun x y -> []) xs"
+                    }
+                ],
+                "model": "test-abstractor"
+            }),
+        )
+        .unwrap();
+    assert_eq!(receipt["job"], job_id);
+    assert_eq!(receipt["abstractions_received"], 1);
+    assert_eq!(receipt["programs_received"], 2);
+
+    // Wait for background check (or dc_check_pending) to finish validation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = operator
+            .call("dc_run_status", json!({ "run": "llm-arm" }))
+            .unwrap();
+        if status["abstractions_pending"] == 0 {
+            assert_eq!(status["library_size"], 1);
+            assert_eq!(status["unnamed"], 1);
+            assert_eq!(status["log_counts"]["abstraction"], 1);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "abstraction check did not finish: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // dc_library reports entry 0 with iteration_added = 0; dc_frontiers shows lib_0.
+    let lib = operator
+        .call("dc_library", json!({ "run": "llm-arm" }))
+        .unwrap();
+    assert_eq!(lib["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(lib["entries"][0]["iteration_added"], 0);
+    assert_eq!(lib["entries"][0]["arity"], 3);
+
+    let frontiers = operator
+        .call("dc_frontiers", json!({ "run": "llm-arm", "iteration": 0 }))
+        .unwrap();
+    for tf in frontiers["iterations"][0]["tasks"].as_array().unwrap() {
+        let prog = tf["members"][0]["program"].as_str().unwrap();
+        assert!(prog.contains("lib_0"), "expected refactored member: {tf}");
+    }
+
+    // Namer names entry 0 -> then proposer gets iteration 1 batch showing the named entry!
+    let nj = namer
+        .call("dc_next_naming_job", json!({ "worker": "n-0" }))
+        .unwrap();
+    namer
+        .call(
+            "dc_submit_naming",
+            json!({
+                "worker": "n-0",
+                "job": nj["job"]["job"],
+                "token": nj["job"]["token"],
+                "name": "collapse_stack",
+                "doc": "Fold a list with a stack rewrite rule."
+            }),
+        )
+        .unwrap();
+
+    let next = proposer
+        .call("dc_next_batch", json!({ "worker": "p-next" }))
+        .unwrap();
+    assert!(next["batch"].is_object(), "{next}");
+    assert!(
+        next["batch"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("collapse_stack"),
+        "{next}"
+    );
+
+    abstractor.kill();
+    namer.kill();
+    proposer.kill();
+    operator.kill();
 }

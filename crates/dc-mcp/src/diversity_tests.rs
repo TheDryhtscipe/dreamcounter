@@ -42,6 +42,7 @@ fn setup(quota: u32) -> (TempDir, Store, RunId) {
         prior_pool: std::collections::BTreeMap::new(),
         prefer_efficient_it0_slots: 0,
         skip_gate: false,
+        llm_abstractions: None,
     };
     store
         .create_run(&run, config, vec![MERGE.to_owned(), CANCEL.to_owned()])

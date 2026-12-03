@@ -14,6 +14,8 @@
 //! * [`verify`]: checking a submitted program against its task.
 //! * [`prompt`]: the payload handed to a proposer.
 //! * [`proposer`]: handing out batches and taking in submissions.
+//! * [`abstractor`]: handing out LLM abstraction jobs and validating
+//!   refactored bundles against `dc_driver::refactor::validate_refactoring`.
 //! * [`iterate`]: ending an iteration with the step of `dc_driver`.
 //! * [`cost`]: measuring what frontier programs cost on their task's sweep.
 //! * [`diversity`]: how varied each task's passed programs are.
@@ -30,13 +32,16 @@
 //! library, frontier sizes and results, which a proposer in the blind arm must
 //! not see. A proposer's server serves one run in one mode and has only that
 //! mode's two tools: `dc-mcp --state-dir <dir> --proposer <run>` has
-//! `dc_next_batch` and `dc_submit`, and `dc-mcp --state-dir <dir> --namer
-//! <run>` has `dc_next_naming_job` and `dc_submit_naming` (decision D23).
+//! `dc_next_batch` and `dc_submit`, `dc-mcp --state-dir <dir> --namer
+//! <run>` has `dc_next_naming_job` and `dc_submit_naming` (decision D23), and
+//! `dc-mcp --state-dir <dir> --abstractor <run>` has `dc_next_abstraction_job`
+//! and `dc_submit_abstractions` (decision D44).
 //! Connect a proposer session only to a proposer's server.
 //!
 //! Started as `dc-mcp --stitch-worker`, the binary is the Stitch worker
 //! process of `dc_finish_iteration` and serves nothing (see [`iterate`]).
 
+pub mod abstractor;
 mod arguments;
 mod blocking;
 pub mod cost;

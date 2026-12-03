@@ -40,7 +40,7 @@ const USES_SHOWN: usize = 3;
 
 /// The names a program has in scope before the library: the primitives'
 /// and the shipped prelude's functions.
-fn builtin_names() -> &'static BTreeSet<String> {
+pub(crate) fn builtin_names() -> &'static BTreeSet<String> {
     static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
     NAMES.get_or_init(|| {
         let prelude = Prelude::load().expect("the shipped prelude loads");
@@ -52,7 +52,7 @@ fn builtin_names() -> &'static BTreeSet<String> {
 
 /// Whether `name` is `fn_` followed by digits only, the form of a generated
 /// name.
-fn is_generated(name: &str) -> bool {
+pub(crate) fn is_generated(name: &str) -> bool {
     name.strip_prefix("fn_")
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -261,6 +261,30 @@ pub fn next_naming_job(
                 "this run does not name abstractions (autodoc is off)".to_owned(),
             ));
         }
+        if state.abstractions_pending() > 0 {
+            let retry = if state.pending_abstraction_check().is_some() {
+                1
+            } else {
+                state
+                    .live_abstraction(now_ms)
+                    .map(|(_, j)| j.deadline_ms)
+                    .min()
+                    .map_or(5, |d| (d - now_ms).div_ceil(1000).max(1))
+            };
+            let reply = NextNamingJob {
+                job: None,
+                wait: Some(Wait {
+                    reason: "new library abstractions are being proposed; no naming job is \
+                             issued until abstraction rounds finish. An abstractor calls \
+                             dc_next_abstraction_job"
+                        .to_owned(),
+                    retry_after_seconds: retry,
+                    names_pending: state.names_pending(),
+                    abstractions_pending: state.abstractions_pending(),
+                }),
+            };
+            return Ok((reply, Vec::new()));
+        }
         if let Some((job, j)) = state.live_naming(now_ms).find(|(_, j)| j.worker == worker) {
             let left = (j.deadline_ms - now_ms).div_ceil(1000).max(1);
             let reply = NextNamingJob {
@@ -273,6 +297,7 @@ pub fn next_naming_job(
                     ),
                     retry_after_seconds: left,
                     names_pending: state.names_pending(),
+                    abstractions_pending: state.abstractions_pending(),
                 }),
             };
             return Ok((reply, Vec::new()));
@@ -283,11 +308,13 @@ pub fn next_naming_job(
                     reason: "every function still to name is held by another job".to_owned(),
                     retry_after_seconds: (first - now_ms).div_ceil(1000).max(1),
                     names_pending: state.names_pending(),
+                    abstractions_pending: state.abstractions_pending(),
                 },
                 None => Wait {
                     reason: "no function waits to be named".to_owned(),
                     retry_after_seconds: 60,
                     names_pending: state.names_pending(),
+                    abstractions_pending: state.abstractions_pending(),
                 },
             };
             return Ok((

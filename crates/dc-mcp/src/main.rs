@@ -8,6 +8,10 @@
 //! `dc-mcp --state-dir <dir> --namer <run>`: the same, with a proposer's
 //! naming tools, `dc_next_naming_job` and `dc_submit_naming`, instead.
 //!
+//! `dc-mcp --state-dir <dir> --abstractor <run>`: the same, with an
+//! abstractor's tools, `dc_next_abstraction_job` and `dc_submit_abstractions`,
+//! instead (decision D44).
+//!
 //! `dc-mcp --stitch-worker`: runs Stitch once, as the worker process of the
 //! operator's `dc_finish_iteration` (`dc_compress::worker`). The server
 //! starts it; it reads a request on standard input.
@@ -25,7 +29,7 @@ use dc_mcp::state::RunId;
 use dc_mcp::store::Store;
 use rmcp::ServiceExt;
 
-const USAGE: &str = "usage: dc-mcp --state-dir <dir> [--proposer <run> | --namer <run>]\n       \
+const USAGE: &str = "usage: dc-mcp --state-dir <dir> [--proposer <run> | --namer <run> | --abstractor <run>]\n       \
                      dc-mcp --stitch-worker";
 
 /// The stack of the runtime's threads, where tool calls and the checks of
@@ -49,6 +53,8 @@ fn arguments() -> Option<(PathBuf, Option<(String, ProposerMode)>)> {
                 ProposerMode::Batch
             } else if role == "--namer" {
                 ProposerMode::Naming
+            } else if role == "--abstractor" {
+                ProposerMode::Abstractor
             } else {
                 return None;
             };
@@ -107,6 +113,7 @@ fn serve(
             |(r, mode)| match mode {
                 ProposerMode::Batch => format!("proposers of run {r}"),
                 ProposerMode::Naming => format!("namers of run {r}"),
+                ProposerMode::Abstractor => format!("abstractors of run {r}"),
             }
         ),
         shown.display()

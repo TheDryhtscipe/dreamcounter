@@ -460,6 +460,30 @@ impl CheckClaim {
     }
 }
 
+/// A claim on checking one abstraction job's submission. Dropping it releases
+/// the claim and leaves its file for the next checker.
+#[derive(Debug)]
+pub struct AbstractionCheckClaim {
+    file: File,
+    path: PathBuf,
+    job: u64,
+}
+
+impl AbstractionCheckClaim {
+    /// The abstraction job it claims.
+    pub fn job(&self) -> u64 {
+        self.job
+    }
+
+    /// Removes the claim's file, then releases the claim.
+    pub fn release(self) {
+        if still_at(&self.file, &self.path).ok() == Some(Some(true)) {
+            let _ = fs::remove_file(&self.path);
+        }
+        drop(self.file);
+    }
+}
+
 /// One journal of a run. A run that is removed and made again has a journal
 /// with another id. See [`Store::read_journal`] and [`Store::commit_to`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +673,88 @@ impl Store {
     pub fn remove_settled_claims(&self, run: &RunId, batches: &[u64]) -> Result<(), StoreError> {
         for &batch in batches {
             if let Some(claim) = self.try_claim_check(run, batch)? {
+                claim.release();
+            }
+        }
+        Ok(())
+    }
+
+    /// The file of the claim on checking abstraction `job` of `run`.
+    fn abstraction_claim_path(&self, run: &RunId, job: u64) -> PathBuf {
+        self.root
+            .join(run.as_str())
+            .join(CHECKS)
+            .join(format!("abs-{job}.lock"))
+    }
+
+    /// Claims the check of abstraction `job`'s submission in `run` without
+    /// waiting. `None` if another checker holds the claim.
+    pub fn try_claim_abstraction_check(
+        &self,
+        run: &RunId,
+        job: u64,
+    ) -> Result<Option<AbstractionCheckClaim>, StoreError> {
+        let path = self.abstraction_claim_path(run, job);
+        let checks = path.parent().unwrap_or(&self.root);
+        match fs::create_dir(checks) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NoSuchRun(run.clone()))
+            }
+            Err(e) => return Err(io_at(checks)(e)),
+        }
+        for _ in 0..CLAIM_TRIES {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(io_at(&path))?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(io_at(&path)(e)),
+            }
+            if still_at(&file, &path).map_err(io_at(&path))? == Some(true) {
+                return Ok(Some(AbstractionCheckClaim { file, path, job }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The abstraction jobs of `run` that have a claim file, held or not, in order.
+    pub fn abstraction_check_claims(&self, run: &RunId) -> Result<Vec<u64>, StoreError> {
+        let dir = self.root.join(run.as_str()).join(CHECKS);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_at(&dir)(e)),
+        };
+        let mut jobs = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io_at(&dir))?;
+            let name = entry.file_name();
+            let job = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("abs-"))
+                .and_then(|n| n.strip_suffix(".lock"))
+                .and_then(|n| n.parse::<u64>().ok());
+            jobs.extend(job);
+        }
+        jobs.sort_unstable();
+        Ok(jobs)
+    }
+
+    /// Removes the claim files of settled abstraction `jobs` of `run` that no
+    /// checker holds.
+    pub fn remove_settled_abstraction_claims(
+        &self,
+        run: &RunId,
+        jobs: &[u64],
+    ) -> Result<(), StoreError> {
+        for &job in jobs {
+            if let Some(claim) = self.try_claim_abstraction_check(run, job)? {
                 claim.release();
             }
         }

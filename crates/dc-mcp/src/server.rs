@@ -3,9 +3,10 @@
 //! There are two servers. [`DcServer`] is the operator's: it creates runs and
 //! reports on them. [`ProposerServer`] is a proposer's: it serves one run in
 //! one [`ProposerMode`], and has only that mode's two tools: `dc_next_batch`
-//! and `dc_submit` (see [`crate::proposer`]), or `dc_next_naming_job` and
-//! `dc_submit_naming` (see [`crate::naming`]). The `dc-mcp` binary serves one
-//! of these.
+//! and `dc_submit` (see [`crate::proposer`]), `dc_next_naming_job` and
+//! `dc_submit_naming` (see [`crate::naming`]), or `dc_next_abstraction_job`
+//! and `dc_submit_abstractions` (see [`crate::abstractor`]). The `dc-mcp`
+//! binary serves one of these.
 //!
 //! Every tool reads or writes through the [`Store`], which brings its copy of
 //! the run up to the journal on disk first. A request the server cannot carry
@@ -30,6 +31,9 @@ use rmcp::service::RequestContext;
 use rmcp::{schemars, tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use serde::{Deserialize, Serialize};
 
+use crate::abstractor::{
+    next_abstraction_job, submit_abstractions, AbstractionReceipt, NextAbstractionJob,
+};
 use crate::diversity::{
     passed_programs, report as diversity_report, DiversityReport, GrowthLimits,
 };
@@ -40,9 +44,9 @@ use crate::proposer::{
     submit, Clock, NextBatch, Receipt, Refused, MAX_CHECK_WORKERS,
 };
 use crate::state::{
-    Arm, Event, FrontierMember, LibraryUptake, LogKind, LogRecord, RunConfig, RunId, RunState,
-    StitchSettings, DEFAULT_MAX_UNCHECKED_PER_BATCH, MAX_EVALUATION_MEMORY,
-    MIN_STITCH_MEMORY_BYTES,
+    Arm, Event, FrontierMember, LibraryUptake, LlmAbstractionSettings, LogKind, LogRecord,
+    RunConfig, RunId, RunState, StitchSettings, SubmittedAbstraction, SubmittedRefactoring,
+    DEFAULT_MAX_UNCHECKED_PER_BATCH, MAX_EVALUATION_MEMORY, MIN_STITCH_MEMORY_BYTES,
 };
 use crate::store::{Refusals, Store, StoreError};
 use crate::verify::{shipped_prelude, VerifierCache};
@@ -197,6 +201,13 @@ pub struct CreateRun {
     /// `prefer_efficient_it0_slots`; decision D40). If absent, the compared
     /// run's, or false.
     pub skip_gate: Option<bool>,
+    /// Optional settings for pull-based LLM abstraction jobs after each
+    /// finished iteration (decision D44). Needs `library_learning`. When
+    /// `run_stitch` is false (default), Stitch is skipped in
+    /// `dc_finish_iteration` and LLM abstraction rounds replace it. Not
+    /// taken from `compared_with`, so two compared runs may differ in it.
+    /// If absent, off.
+    pub llm_abstractions: Option<LlmAbstractionSettings>,
 }
 
 /// One entry of `dc_create_run`'s seed_entries.
@@ -278,6 +289,8 @@ pub struct LogCounts {
     /// record. More than 0 can mean lost changes: look at the `torn-*` files
     /// in the run's directory. Such a file with no report means the same.
     pub recovery: u64,
+    /// LLM abstraction validation reports (decision D44).
+    pub abstraction: u64,
 }
 
 /// Where a run is.
@@ -346,9 +359,15 @@ pub struct RunStatus {
     /// omit gate size and step limits on non-efficiency-guided batches
     /// (decision D40).
     pub skip_gate: bool,
+    /// Optional settings for pull-based LLM abstraction jobs (decision D44).
+    pub llm_abstractions: Option<LlmAbstractionSettings>,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.
     pub unnamed: u64,
+    /// How many LLM abstraction rounds still wait to finish in the current
+    /// iteration (decision D44). While any does, no batch or naming job is
+    /// issued.
+    pub abstractions_pending: u64,
     /// How many log records of each kind the run has.
     pub log_counts: LogCounts,
     /// How many batches the run has issued, in all iterations.
@@ -394,7 +413,7 @@ impl RunStatus {
             lease_seconds: config.lease_ms.div_ceil(1000),
             max_unchecked_per_batch: config.max_unchecked_per_batch,
             frontier_size: config.frontier_size,
-            stitch: config.library_learning.then(|| StitchStatus {
+            stitch: config.runs_stitch().then(|| StitchStatus {
                 iterations: config.stitch.iterations,
                 max_arity: config.stitch.max_arity,
                 wall_seconds: config.stitch.wall_ms.div_ceil(1000),
@@ -421,7 +440,9 @@ impl RunStatus {
             prior_pool: config.prior_pool.clone(),
             prefer_efficient_it0_slots: config.prefer_efficient_it0_slots,
             skip_gate: config.skip_gate,
+            llm_abstractions: config.llm_abstractions,
             unnamed: state.names_pending(),
+            abstractions_pending: state.abstractions_pending(),
             tasks: state
                 .tasks()
                 .iter()
@@ -435,6 +456,7 @@ impl RunStatus {
                 compression: state.log_count(LogKind::Compression),
                 note: state.log_count(LogKind::Note),
                 recovery: state.log_count(LogKind::Recovery),
+                abstraction: state.log_count(LogKind::Abstraction),
             },
             batches_issued: usize::try_from(state.batch_count()).unwrap_or(usize::MAX),
             current: IterationStats::of(state, refusals, state.iteration()),
@@ -751,6 +773,7 @@ impl IterationStats {
             },
             pending_checks: if current {
                 state.pending_checks().len()
+                    + usize::from(state.pending_abstraction_check().is_some())
             } else {
                 0
             },
@@ -794,6 +817,10 @@ pub struct CheckReport {
     /// by a process that hangs: stop that process, and its claim goes with
     /// it.
     pub claimed_elsewhere: Vec<u64>,
+    /// The abstraction job this call left to another server, which held its
+    /// claim, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abstraction_claimed_elsewhere: Option<u64>,
     /// The most submissions this call would check at once: the workers
     /// asked for, or the default. It starts no more workers than
     /// submissions wait when it begins.
@@ -1240,8 +1267,11 @@ impl DcServer {
             }
         };
         let library_learning = arg.library_learning.unwrap_or(true);
+        let llm_abstractions = arg.llm_abstractions;
+        let runs_stitch =
+            library_learning && llm_abstractions.as_ref().is_none_or(|a| a.run_stitch);
         // Refused here, in the tool's own names and units.
-        if !library_learning {
+        if !runs_stitch {
             for (name, given) in [
                 ("stitch_iterations", arg.stitch_iterations.is_some()),
                 ("stitch_max_arity", arg.stitch_max_arity.is_some()),
@@ -1249,10 +1279,17 @@ impl DcServer {
                 ("stitch_memory_mib", arg.stitch_memory_mib.is_some()),
             ] {
                 if given {
-                    return Err(format!(
-                        "{name} is a Stitch setting, and a run with library_learning off \
-                         runs no Stitch"
-                    ));
+                    return Err(if !library_learning {
+                        format!(
+                            "{name} is a Stitch setting, and a run with library_learning off \
+                             runs no Stitch"
+                        )
+                    } else {
+                        format!(
+                            "{name} is a Stitch setting, and this run has llm_abstractions with \
+                             run_stitch off"
+                        )
+                    });
                 }
             }
         }
@@ -1276,6 +1313,7 @@ impl DcServer {
             for (name, given) in [
                 ("refuse_bucketing", refuse_bucketing),
                 ("seed_entries", !seed_entries.is_empty()),
+                ("llm_abstractions", llm_abstractions.is_some()),
             ] {
                 if given {
                     return Err(format!(
@@ -1400,6 +1438,7 @@ impl DcServer {
                     .skip_gate
                     .or(other.as_ref().map(|(c, _)| c.skip_gate))
                     .unwrap_or(false),
+                llm_abstractions,
             };
             if let (Some(name), Some((other_config, other_tasks))) = (&compared_with, &other) {
                 let found = differences(&config, &tasks, other_config, other_tasks);
@@ -1649,13 +1688,17 @@ impl DcServer {
             let done = check_pending_parallel(store, &run, &verifiers, workers)
                 .map_err(|e| e.to_string())?;
             let pending_checks = store
-                .read(&run, |state| state.pending_checks().len())
+                .read(&run, |state| {
+                    state.pending_checks().len()
+                        + usize::from(state.pending_abstraction_check().is_some())
+                })
                 .map_err(|e| e.to_string())?;
             Ok(CheckReport {
                 run: run.as_str().to_owned(),
                 checked: done.checked,
                 pending_checks,
                 claimed_elsewhere: done.claimed_elsewhere,
+                abstraction_claimed_elsewhere: done.abstraction_claimed_elsewhere,
                 workers,
             })
         })
@@ -1756,7 +1799,27 @@ pub struct SubmitNamingArgs {
     pub doc: String,
 }
 
-/// Which of a proposer's two jobs a [`ProposerServer`] serves.
+/// The arguments of `dc_submit_abstractions`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitAbstractionsArgs {
+    /// Your id: the one you gave `dc_next_abstraction_job` for this job.
+    pub worker: String,
+    /// The job's number, from `dc_next_abstraction_job`.
+    pub job: u64,
+    /// The job's token, from `dc_next_abstraction_job`.
+    pub token: String,
+    /// Candidate abstractions, in definition order (may be empty if no
+    /// abstraction improves the corpus).
+    pub abstractions: Vec<SubmittedAbstraction>,
+    /// Candidate refactored programs calling the proposed abstractions, keyed
+    /// by anonymous task label from the prompt (e.g. `task_0`).
+    pub programs: Vec<SubmittedRefactoring>,
+    /// The model you are, if you know it: 1 to 200 bytes.
+    pub model: Option<String>,
+}
+
+/// Which of a proposer's modes a [`ProposerServer`] serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposerMode {
     /// Batches: `dc_next_batch` and `dc_submit` (decision D11).
@@ -1764,6 +1827,9 @@ pub enum ProposerMode {
     /// Naming new abstractions: `dc_next_naming_job` and `dc_submit_naming`
     /// (decision D23).
     Naming,
+    /// Proposing and refactoring abstractions: `dc_next_abstraction_job` and
+    /// `dc_submit_abstractions` (decision D44).
+    Abstractor,
 }
 
 /// The MCP server a proposer connects to (decision D11). It serves one run
@@ -1895,6 +1961,7 @@ impl ProposerServer {
             tools: match mode {
                 ProposerMode::Batch => Self::batch_tools(),
                 ProposerMode::Naming => Self::naming_tools(),
+                ProposerMode::Abstractor => Self::abstractor_tools(),
             },
             clock,
             checker: Arc::default(),
@@ -2115,10 +2182,15 @@ impl ProposerServer {
         Parameters(arg): Parameters<NextBatchArgs>,
     ) -> Result<Json<NextNamingJob>, String> {
         let verifiers = Arc::clone(&self.verifiers);
-        self.blocking(move |store, run, now| {
-            next_naming_job(store, run, &arg.worker, now, &verifiers)
-        })
-        .await
+        let reply = self
+            .blocking(move |store, run, now| {
+                next_naming_job(store, run, &arg.worker, now, &verifiers)
+            })
+            .await;
+        if reply.as_ref().is_ok_and(|r| r.0.wait.is_some()) {
+            self.check_if_idle();
+        }
+        reply
     }
 
     /// Takes in a name and doc for a naming job (decision D23).
@@ -2144,6 +2216,63 @@ impl ProposerServer {
             )
         })
         .await
+    }
+}
+
+#[tool_router(router = abstractor_tools)]
+impl ProposerServer {
+    /// Hands out an LLM abstraction job (decision D44).
+    #[tool(
+        name = "dc_next_abstraction_job",
+        description = "Get an LLM abstraction job: the current library and anonymised \
+                       cost-selected frontier programs, to propose shared abstractions and \
+                       refactored programs. If there is no job now, `job` is null and `wait` \
+                       says why and when to ask again."
+    )]
+    async fn next_abstraction_job(
+        &self,
+        Parameters(arg): Parameters<NextBatchArgs>,
+    ) -> Result<Json<NextAbstractionJob>, String> {
+        let verifiers = Arc::clone(&self.verifiers);
+        let reply = self
+            .blocking(move |store, run, now| {
+                next_abstraction_job(store, run, &arg.worker, now, &verifiers)
+            })
+            .await;
+        if reply.as_ref().is_ok_and(|r| r.0.wait.is_some()) {
+            self.check_if_idle();
+        }
+        reply
+    }
+
+    /// Takes in proposed abstractions and refactored programs (decision D44).
+    #[tool(
+        name = "dc_submit_abstractions",
+        description = "Submit candidate abstractions and refactored programs for an abstraction \
+                       job, with the job's number and token from dc_next_abstraction_job. The \
+                       reply acknowledges receipt; validation runs in the background."
+    )]
+    async fn submit_abstractions(
+        &self,
+        Parameters(arg): Parameters<SubmitAbstractionsArgs>,
+    ) -> Result<Json<AbstractionReceipt>, String> {
+        let receipt = self
+            .blocking(move |store, run, now| {
+                submit_abstractions(
+                    store,
+                    run,
+                    arg.job,
+                    &arg.worker,
+                    &arg.token,
+                    arg.abstractions,
+                    arg.programs,
+                    arg.model,
+                    now,
+                )
+            })
+            .await;
+        self.check_in_background();
+        receipt
     }
 }
 
@@ -2332,6 +2461,7 @@ mod tests {
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
+            llm_abstractions: None,
         };
         let tasks = vec!["a".to_owned(), "b".to_owned()];
         // What does not fix the proposals may differ.
@@ -2485,6 +2615,7 @@ mod tests {
                     prior_pool: std::collections::BTreeMap::new(),
                     prefer_efficient_it0_slots: 0,
                     skip_gate: false,
+                    llm_abstractions: None,
                 },
                 vec!["collapse/merge".into()],
             )
@@ -2580,6 +2711,7 @@ mod tests {
                         prior_pool: std::collections::BTreeMap::new(),
                         prefer_efficient_it0_slots: 0,
                         skip_gate: false,
+                        llm_abstractions: None,
                     },
                     vec!["collapse/merge".into()],
                 )

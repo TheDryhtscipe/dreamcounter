@@ -415,13 +415,14 @@ impl RunRecords {
     /// The run's settings: `dc_run_status` without the fields that say
     /// where the run is rather than how it was made.
     pub fn settings(&self) -> BTreeMap<String, Value> {
-        const PROGRESS: [&str; 10] = [
+        const PROGRESS: [&str; 11] = [
             "run",
             "seed",
             "iteration",
             "tasks",
             "library_size",
             "unnamed",
+            "abstractions_pending",
             "log_counts",
             "batches_issued",
             "current",
