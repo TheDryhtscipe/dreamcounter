@@ -47,6 +47,7 @@ fn config(quota: u32, prelude: u64) -> RunConfig {
         prior_pool: std::collections::BTreeMap::new(),
         prefer_efficient_it0_slots: 0,
         skip_gate: false,
+        llm_abstractions: None,
     }
 }
 
@@ -356,6 +357,7 @@ fn an_iteration_that_lacks_programs_or_checks_does_not_end() {
             iteration: 0,
             short,
             pending_checks,
+            abstractions_pending: 0,
         } => (short, pending_checks),
         other => panic!("{other:?}"),
     };
