@@ -1222,6 +1222,16 @@ fn lib(arity: u32, term: &str) -> LibraryEntry {
     }
 }
 
+/// `n` entries of type `Int -> Int`: entry 0 has let binders, and entry `k` is
+/// `λ. lib_(k-1) (lib_(k-1) $0)`.
+fn doubling_chain(n: usize) -> Vec<LibraryEntry> {
+    let mut entries = vec![lib(1, "(lam (let 0 (let 0 (add $2 $2))))")];
+    for k in 1..n {
+        entries.push(lib(1, &format!("(lam (lib_{0} (lib_{0} $0)))", k - 1)));
+    }
+    entries
+}
+
 #[test]
 fn bad_input_state_is_an_error() {
     let one = || vec![task("a", "Int")];
@@ -1258,6 +1268,12 @@ fn bad_input_state_is_an_error() {
             &[],
             |e| matches!(e, DriverError::Library { index: 1, .. }),
         ),
+        // A chain of entries in which each uses the one before twice: entry k
+        // written out is 2^k times the size of entry 0.
+        case(doubling_chain(32), &[], |e| {
+            matches!(e, DriverError::Library { index: 10..=25, reason }
+                if reason.contains("too large to expand"))
+        }),
         // A frontier for a task the run does not have.
         case(vec![], &[("b", &["1"])], |e| {
             *e == DriverError::UnknownTask("b".into())

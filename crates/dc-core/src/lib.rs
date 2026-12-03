@@ -6,7 +6,7 @@ pub mod sexpr;
 pub mod term;
 pub mod types;
 
-pub use expand::{expand, ExpandError, Expander, LibDef};
+pub use expand::{expand, ExpandError, Expander, LibDef, DEFAULT_STEP_LIMIT};
 pub use prim::Prim;
 pub use term::{Arena, LibId, Term, TermId};
 pub use types::{Scheme, TyVar, Type, TypeChecker, TypeError, TypeErrorKind};

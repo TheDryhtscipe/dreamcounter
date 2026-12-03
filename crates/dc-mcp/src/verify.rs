@@ -208,19 +208,12 @@ impl Verifier {
                     .map_err(|e| bad(e.to_string()))?;
             }
         }
-        let bad_expansion = |e: ExpandError| {
-            let index = match e {
-                ExpandError::UnknownLib(LibId(l))
-                | ExpandError::ForwardReference { lib: LibId(l), .. }
-                | ExpandError::NotClosed { lib: LibId(l), .. }
-                | ExpandError::TooFewLambdas { lib: LibId(l), .. } => l as usize,
-            };
-            BadLibrary {
-                index,
-                reason: e.to_string(),
-            }
+        // `entry` is the entry being written out when the error names no library.
+        let bad_expansion = |e: ExpandError, entry: usize| BadLibrary {
+            index: e.lib().map_or(entry, |LibId(l)| l as usize),
+            reason: e.to_string(),
         };
-        let mut expander = Expander::new(&mut arena, &defs).map_err(bad_expansion)?;
+        let mut expander = Expander::new(&mut arena, &defs).map_err(|e| bad_expansion(e, 0))?;
         let mut repeated = Vec::with_capacity(defs.len());
         for (index, def) in defs.iter().enumerate() {
             // A reference with no arguments expands to the entry's whole
@@ -232,7 +225,7 @@ impl Verifier {
             let reference = arena.lib(LibId(id));
             let whole = expander
                 .expand(&mut arena, reference)
-                .map_err(bad_expansion)?;
+                .map_err(|e| bad_expansion(e, index))?;
             repeated.push(repeated_parameters(&arena, whole, def.arity));
         }
         Ok(Verifier {
@@ -588,6 +581,29 @@ mod tests {
             .unwrap();
         let good = v.references.last().unwrap().entry;
         (v.family, v.source, good)
+    }
+
+    #[test]
+    fn a_library_too_large_to_write_out_is_refused() {
+        // Entry k uses entry k - 1 twice, so written out it is 2^k times the size
+        // of entry 0: far more than memory holds at entry 31.
+        let entry = |term: String| LibraryEntry {
+            arity: 1,
+            term,
+            name: None,
+            doc: None,
+        };
+        let mut library = vec![entry("(lam (let 0 (let 0 (add $2 $2))))".to_owned())];
+        for k in 1..32 {
+            library.push(entry(format!("(lam (lib_{0} (lib_{0} $0)))", k - 1)));
+        }
+        let Err(bad) = Verifier::new(&library, dc_tasks::harness::DEFAULT_MAX_MEMORY) else {
+            panic!("the library was accepted");
+        };
+        assert!((10..=25).contains(&bad.index), "{bad}");
+        assert!(bad.reason.contains("too large to expand"), "{bad}");
+        // A short chain of the same entries is fine.
+        assert!(Verifier::new(&library[..8], dc_tasks::harness::DEFAULT_MAX_MEMORY).is_ok());
     }
 
     #[test]
