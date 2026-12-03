@@ -74,6 +74,12 @@ pub const MAX_REFACTORED_PROGRAMS: usize = 64;
 /// The largest arity allowed for a proposed abstraction.
 pub const MAX_ABSTRACTION_ARITY: u32 = 16;
 
+/// What an abstractor's [`Wait`] gives as `names_pending`, whatever the run
+/// has. An accepted bundle adds unnamed entries, so the true count would tell
+/// the abstractor whether its last submission was accepted, and how many of
+/// its abstractions joined the library.
+const BLIND_NAMES_PENDING: u64 = 0;
+
 /// An abstraction job as the abstractor gets it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AbstractionPayload {
@@ -160,6 +166,11 @@ pub struct AbstractionCheckReport {
     pub program_errors: Vec<ProgramCheckError>,
     /// Quantitative report from `dc_driver::refactor::validate_refactoring`.
     pub refactor: Option<RefactorReport>,
+    /// Why the server could not validate the submission, if it could not.
+    /// The round then ends with the bundle rejected, so that a submission
+    /// the server cannot check does not hold the run for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What [`check_pending_abstraction`] did.
@@ -383,7 +394,7 @@ pub fn next_abstraction_job(
                 wait: Some(Wait {
                     reason: "no abstraction job is pending".to_owned(),
                     retry_after_seconds: 60,
-                    names_pending: state.names_pending(),
+                    names_pending: BLIND_NAMES_PENDING,
                     abstractions_pending: 0,
                 }),
             };
@@ -395,7 +406,7 @@ pub fn next_abstraction_job(
                 wait: Some(Wait {
                     reason: "an abstraction submission has come in and is being checked".to_owned(),
                     retry_after_seconds: 1,
-                    names_pending: state.names_pending(),
+                    names_pending: BLIND_NAMES_PENDING,
                     abstractions_pending: state.abstractions_pending(),
                 }),
             };
@@ -415,7 +426,7 @@ pub fn next_abstraction_job(
                          when its lease ends, in {left} seconds"
                     ),
                     retry_after_seconds: left,
-                    names_pending: state.names_pending(),
+                    names_pending: BLIND_NAMES_PENDING,
                     abstractions_pending: state.abstractions_pending(),
                 }),
             };
@@ -432,7 +443,7 @@ pub fn next_abstraction_job(
                 wait: Some(Wait {
                     reason: "the current abstraction round is held by another job".to_owned(),
                     retry_after_seconds: left,
-                    names_pending: state.names_pending(),
+                    names_pending: BLIND_NAMES_PENDING,
                     abstractions_pending: state.abstractions_pending(),
                 }),
             };
@@ -987,6 +998,63 @@ pub fn check_pending_abstraction(
     check_pending_abstraction_with_budget(store, run, verifiers, MEASURE_BUDGET)
 }
 
+/// The `(AbstractionChecked, Logged)` events of a validated submission.
+type CheckEvents = (Event, Event);
+
+/// What validates a pending submission from its snapshot.
+type Validate<'a> = dyn Fn(&PendingSnapshot) -> Result<CheckEvents, Refused> + 'a;
+
+/// The events that end `snap`'s round with its bundle rejected because the
+/// server could not validate it, for the reason `why`.
+fn unvalidated(snap: &PendingSnapshot, why: String) -> (Event, Event) {
+    let report = AbstractionCheckReport {
+        job: snap.job,
+        round: snap.round,
+        accepted: false,
+        new_abstractions: 0,
+        abstraction_errors: Vec::new(),
+        program_errors: Vec::new(),
+        refactor: None,
+        error: Some(cut_error(why)),
+    };
+    let log_event = Event::Logged(LogRecord {
+        kind: LogKind::Abstraction,
+        iteration: snap.iteration,
+        task: None,
+        text: serde_json::to_string(&report)
+            .expect("an abstraction check report serialises to JSON"),
+    });
+    let checked_event = Event::AbstractionChecked(AbstractionChecked {
+        job: snap.job,
+        library_len: snap.library.len() as u64,
+        accepted: false,
+        new_library: Vec::new(),
+        updated_frontiers: BTreeMap::new(),
+    });
+    (checked_event, log_event)
+}
+
+/// Validates `snap` with `validate`. If `validate` fails or panics, the
+/// result is a rejection that says why: validation reads only the snapshot,
+/// so trying again would fail the same way, and the round would never end.
+fn validate_or_reject(snap: &PendingSnapshot, validate: &Validate<'_>) -> (Event, Event) {
+    match panic::catch_unwind(AssertUnwindSafe(|| validate(snap))) {
+        Ok(Ok(events)) => events,
+        Ok(Err(e)) => unvalidated(snap, format!("the submission could not be validated: {e}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            unvalidated(
+                snap,
+                format!("the server failed while validating the submission: {why}"),
+            )
+        }
+    }
+}
+
 /// Checks any pending abstraction submission of `run` with `budget` for
 /// growth-sweep measurements.
 pub fn check_pending_abstraction_with_budget(
@@ -994,6 +1062,16 @@ pub fn check_pending_abstraction_with_budget(
     run: &RunId,
     _verifiers: &VerifierCache,
     budget: Duration,
+) -> Result<AbstractionChecks, Refused> {
+    check_pending_abstraction_with(store, run, &|snap| validate_snapshot(snap, budget))
+}
+
+/// Checks any pending abstraction submission of `run`, validating it with
+/// `validate`.
+fn check_pending_abstraction_with(
+    store: &Store,
+    run: &RunId,
+    validate: &Validate<'_>,
 ) -> Result<AbstractionChecks, Refused> {
     store
         .read(run, |state| {
@@ -1037,14 +1115,8 @@ pub fn check_pending_abstraction_with_budget(
 
     // Run full validation without holding the run's lock, releasing freed
     // heap memory afterwards (mirroring batch checks).
-    let validated = crate::blocking::releasing(|| validate_snapshot(&snap, budget));
-    let (checked_event, log_event) = match validated {
-        Ok(events) => events,
-        Err(e) => {
-            claim.release();
-            return Err(e);
-        }
-    };
+    let (checked_event, log_event) =
+        crate::blocking::releasing(|| validate_or_reject(&snap, validate));
 
     let wrote: Option<bool> = store.commit_to(run, journal, |state| -> Result<_, Refused> {
         let still = state.pending_abstraction_check() == Some(snap.job)
@@ -1141,7 +1213,10 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event,
     // 3. Compile, D35-bind, verify examples/gate, and measure growth sweeps
     //    (reusing known baseline costs for identical expansions) for each
     //    refactored program.
-    let measure_deadline = Instant::now() + budget;
+    // The budget counts only the time the sweeps take. The examples and
+    // gates of the submission's programs run in the same loop, and must not
+    // use up the budget of the programs after them.
+    let mut budget_left = budget;
     let mut refactored: Vec<RefactoredProgram> = Vec::new();
     let mut verified_costs: Vec<ProgramCost> = Vec::new();
     let mut program_errors: Vec<ProgramCheckError> = Vec::new();
@@ -1181,13 +1256,19 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event,
                     }
                     fallback => {
                         let measured = match &extended_verifier {
-                            Some(v) => measure_program(
-                                v,
-                                real_task,
-                                &stored,
-                                &mut || Instant::now() >= measure_deadline,
-                                OUT_OF_TIME,
-                            ),
+                            Some(v) => {
+                                let started = Instant::now();
+                                let deadline = started + budget_left;
+                                let measured = measure_program(
+                                    v,
+                                    real_task,
+                                    &stored,
+                                    &mut || Instant::now() >= deadline,
+                                    OUT_OF_TIME,
+                                );
+                                budget_left = budget_left.saturating_sub(started.elapsed());
+                                measured
+                            }
                             None => ProgramCost::NotMeasured {
                                 reason: "no valid proposed abstractions to measure against"
                                     .to_owned(),
@@ -1342,6 +1423,7 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event,
         abstraction_errors,
         program_errors,
         refactor: Some(outcome.report),
+        error: None,
     };
     let log_event = Event::Logged(LogRecord {
         kind: LogKind::Abstraction,

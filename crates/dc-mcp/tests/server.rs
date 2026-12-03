@@ -2596,6 +2596,13 @@ fn abstractor_server_lockdown_and_end_to_end_refactoring_workflow() {
         .unwrap();
     assert!(name_wait["job"].is_null());
     assert_eq!(name_wait["wait"]["abstractions_pending"], 1);
+    assert!(
+        name_wait["wait"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("dc_next_abstraction_job"),
+        "{name_wait}"
+    );
 
     // Abstractor pulls job 0 and submits a real higher-order abstraction + refactorings.
     let got_abs = abstractor
@@ -2729,4 +2736,76 @@ let collapse_stack redex replace xs =
     namer.kill();
     proposer.kill();
     operator.kill();
+}
+
+/// Adversarial review test (not part of the change): every other tool is
+/// refused on the abstractor's server even when called with valid arguments.
+#[test]
+fn adv_abstractor_lockdown_with_valid_arguments() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    for run in ["a-run", "other"] {
+        operator
+            .call(
+                "dc_create_run",
+                json!({
+                    "run": run, "seed": 5, "proposals_per_task": 1, "frontier_size": 2,
+                    "tasks": ["collapse/merge", "collapse/cancel"],
+                    "llm_abstractions": { "rounds": 1 }
+                }),
+            )
+            .unwrap();
+    }
+    let mut abstractor = Client::start_abstractor(dir.path(), "a-run");
+    for (tool, args) in [
+        ("dc_next_batch", json!({ "worker": "w" })),
+        (
+            "dc_submit",
+            json!({ "worker": "w", "batch": 0, "token": "t", "programs": ["let solve xs = xs"] }),
+        ),
+        ("dc_next_naming_job", json!({ "worker": "w" })),
+        (
+            "dc_submit_naming",
+            json!({ "worker": "w", "job": 0, "token": "t", "name": "n", "doc": "d" }),
+        ),
+        ("dc_run_status", json!({ "run": "a-run" })),
+        ("dc_list_runs", json!({})),
+        ("dc_frontiers", json!({ "run": "a-run" })),
+        ("dc_library", json!({ "run": "a-run" })),
+        ("dc_proposal_stats", json!({ "run": "a-run" })),
+        ("dc_diversity", json!({ "run": "a-run" })),
+        ("dc_check_pending", json!({ "run": "a-run" })),
+        ("dc_finish_iteration", json!({ "run": "a-run" })),
+        ("dc_add_note", json!({ "run": "a-run", "text": "x" })),
+        (
+            "dc_create_run",
+            json!({ "run": "zzz", "seed": 1, "proposals_per_task": 1, "frontier_size": 2, "tasks": ["collapse/merge"] }),
+        ),
+    ] {
+        let resp = abstractor.raw_request("tools/call", json!({ "name": tool, "arguments": args }));
+        eprintln!("{tool}: {resp}");
+        assert!(
+            resp.get("error").is_some(),
+            "{tool} was not refused: {resp}"
+        );
+        assert!(resp.get("result").is_none(), "{tool}: {resp}");
+    }
+    // Its own tools cannot be pointed at another run.
+    let resp = abstractor.raw_request(
+        "tools/call",
+        json!({ "name": "dc_next_abstraction_job", "arguments": { "worker": "w", "run": "other" } }),
+    );
+    eprintln!("extra run arg: {resp}");
+    assert!(
+        resp.get("error").is_some() || resp["result"]["isError"] == json!(true),
+        "{resp}"
+    );
+    let ok = abstractor
+        .call("dc_next_abstraction_job", json!({ "worker": "w" }))
+        .unwrap();
+    eprintln!("own tool: {ok}");
+    assert!(operator
+        .call("dc_run_status", json!({ "run": "zzz" }))
+        .is_err());
+    abstractor.kill();
 }

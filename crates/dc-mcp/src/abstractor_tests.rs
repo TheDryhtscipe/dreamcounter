@@ -282,6 +282,12 @@ fn prompt_is_anonymised_cost_selected_and_blocks_batches_and_naming() {
         .wait
         .unwrap();
     assert_eq!(name_wait.abstractions_pending, 1);
+    // Every wait has the count, so the reason is what shows that the rounds
+    // are why naming waits.
+    assert!(
+        name_wait.reason.contains("dc_next_abstraction_job"),
+        "{name_wait:?}"
+    );
 
     // Abstractor pulls job 0.
     let got = next_abstraction_job(&store, &run, "abs-1", 10, &v)
@@ -456,7 +462,7 @@ fn valid_refactoring_extends_library_and_updates_frontiers_atomically() {
 }
 
 #[test]
-fn d35_binds_multi_use_arguments_in_proposed_abstractions() {
+fn d35_binds_multi_use_arguments_passed_to_proposed_abstractions() {
     // Propose an abstraction that evaluates its `f` or `val` argument inside a
     // lambda mapped over a list (so D35 MUST let-bind non-free arguments once!).
     // Without D35, passing a non-free computation `expensive` to `val` would
@@ -1590,4 +1596,811 @@ fn run_stitch_true_combines_stitch_and_llm_abstractions() {
         "prompt after Stitch must show Stitch's fn_0: {}",
         got.prompt
     );
+}
+
+/// Tests that came out of the adversarial review of the change: hostile
+/// submissions, races, and what an abstractor can learn from its replies.
+mod adv {
+    use super::*;
+
+    fn settings(rounds: u32, max_proposals: u32) -> LlmAbstractionSettings {
+        LlmAbstractionSettings {
+            rounds,
+            max_proposals,
+            min_tasks: 2,
+            run_stitch: false,
+        }
+    }
+
+    fn three(cfg: RunConfig) -> (TempDir, Store, RunId, VerifierCache) {
+        setup_after_it0(
+            cfg,
+            &[MERGE, CANCEL, ABSORB],
+            &[
+                (MERGE, collapse_ref(MERGE, true)),
+                (CANCEL, collapse_ref(CANCEL, true)),
+                (ABSORB, collapse_ref(ABSORB, true)),
+            ],
+        )
+    }
+
+    /// Balanced sum of `leaves`.
+    fn balanced(leaves: &[String]) -> String {
+        if leaves.len() == 1 {
+            return leaves[0].clone();
+        }
+        let (a, b) = leaves.split_at(leaves.len() / 2);
+        format!("({}+{})", balanced(a), balanced(b))
+    }
+
+    fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn adv_garbage_submission_ends_round() {
+        let (dir, store, run, v) = three(base_config(Some(settings(1, 8))));
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let abs = vec![
+            SubmittedAbstraction {
+                name: "\0\u{1}\n".into(),
+                code: "\0\0\0".into(),
+            },
+            SubmittedAbstraction {
+                name: "dup".into(),
+                code: "let dup x = (x, x)".into(),
+            },
+            SubmittedAbstraction {
+                name: "dup".into(),
+                code: "let dup x = (x, x)".into(),
+            },
+            SubmittedAbstraction {
+                name: "é".repeat(100),
+                code: "é".repeat(30000),
+            },
+            SubmittedAbstraction {
+                name: "selfy".into(),
+                code: "let selfy x = selfy x".into(),
+            },
+            SubmittedAbstraction {
+                name: "two".into(),
+                code: "let two x = x\nlet other y = y".into(),
+            },
+            SubmittedAbstraction {
+                name: "unusedp".into(),
+                code: "let unusedp x y = x".into(),
+            },
+            SubmittedAbstraction {
+                name: "loopy".into(),
+                code: "let loopy x = fix (fun self y -> self y) x".into(),
+            },
+        ];
+        let mut progs = Vec::new();
+        for label in [
+            "task_0",
+            "task_00",
+            "task_+1",
+            "task_-1",
+            "task_99999999999999999999999",
+            "task_3",
+            "",
+            "task_1 ",
+        ] {
+            if label.is_empty() {
+                continue;
+            }
+            progs.push(SubmittedRefactoring {
+                task: label.into(),
+                code: "let solve xs = loopy xs".into(),
+            });
+            progs.push(SubmittedRefactoring {
+                task: label.into(),
+                code: "let solve xs = fst (dup xs)".into(),
+            });
+            progs.push(SubmittedRefactoring {
+                task: label.into(),
+                code: "é".repeat(3000),
+            });
+        }
+        submit_abstractions(&store, &run, got.job, "a", &got.token, abs, progs, None, 20).unwrap();
+        let done = check_pending(&store, &run, &v).unwrap();
+        assert_eq!(done.checked, 1);
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.abstractions_pending(), 0);
+        let logs = store.log(&run).unwrap();
+        let text = &logs
+            .iter()
+            .find(|r| r.kind == LogKind::Abstraction)
+            .unwrap()
+            .text;
+        eprintln!("REPORT {text}");
+        let fresh = Store::open(dir.path()).unwrap();
+        assert_eq!(fresh.state(&run).unwrap(), state);
+    }
+
+    /// Chained abstractions whose written-out expansion is astronomically
+    /// large as a tree (N^k) though small as a DAG.
+    #[test]
+    fn adv_tree_blowup_abstractions() {
+        let (_dir, store, run, v) = three(base_config(Some(settings(1, 8))));
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let n = 2500;
+        let mut abs = Vec::new();
+        let leaves: Vec<String> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    "x".to_owned()
+                } else {
+                    format!("{i}")
+                }
+            })
+            .collect();
+        abs.push(SubmittedAbstraction {
+            name: "g0".into(),
+            code: format!("let g0 x = {}", balanced(&leaves)),
+        });
+        for k in 1..8 {
+            let leaves: Vec<String> = (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        format!("g{} x", k - 1)
+                    } else {
+                        format!("g{} {i}", k - 1)
+                    }
+                })
+                .collect();
+            abs.push(SubmittedAbstraction {
+                name: format!("g{k}"),
+                code: format!("let g{k} x = {}", balanced(&leaves)),
+            });
+        }
+        for a in &abs {
+            assert!(a.code.len() < MAX_PROGRAM_LEN, "{}", a.code.len());
+        }
+        let t_merge = anon_label(&store, &run, got.job, MERGE);
+        let t_cancel = anon_label(&store, &run, got.job, CANCEL);
+        let progs = vec![
+            SubmittedRefactoring {
+                task: t_merge,
+                code: format!(
+                    "let dead u = g7 u\n{}",
+                    MERGE_REFACTORED.replace("collapse_stack", "cs")
+                ),
+            },
+            SubmittedRefactoring {
+                task: t_cancel,
+                code: format!(
+                    "{}\nlet solve xs = let _ = (fun u -> g7 u) in cancel_good xs\n",
+                    dc_tasks::families::development()
+                        .into_iter()
+                        .find(|v| v.family.name() == CANCEL)
+                        .unwrap()
+                        .source
+                ),
+            },
+        ];
+        submit_abstractions(&store, &run, got.job, "a", &got.token, abs, progs, None, 20).unwrap();
+        let t = std::time::Instant::now();
+        let done = big_stack(move || {
+            let r = check_pending(&store, &run, &v);
+            let logs = store.log(&run).unwrap();
+            if let Some(l) = logs.iter().find(|r| r.kind == LogKind::Abstraction) {
+                eprintln!("REPORT {}", &l.text[..l.text.len().min(4000)]);
+            }
+            (r, store.state(&run).unwrap().abstractions_pending())
+        });
+        eprintln!("took {:?}", t.elapsed());
+        assert_eq!(done.0.unwrap().checked, 1);
+        assert_eq!(done.1, 0);
+    }
+
+    /// A correct refactoring whose program has a very deep chain of lets.
+    #[test]
+    fn adv_deep_let_chain_program() {
+        let (_dir, store, run, v) = three(base_config(Some(settings(1, 3))));
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let mut deep = String::from("let a0 = 0\n");
+        let n = 3000;
+        for i in 1..=n {
+            deep.push_str(&format!("let a{i} = a{}\n", i - 1));
+        }
+        let mk = |body: &str| {
+            format!(
+                "{deep}{}",
+                body.replace(
+                    "let solve xs = ",
+                    &format!("let solve xs = let _ = a{n} in ")
+                )
+            )
+        };
+        let progs = vec![
+            SubmittedRefactoring {
+                task: anon_label(&store, &run, got.job, MERGE),
+                code: mk(MERGE_REFACTORED),
+            },
+            SubmittedRefactoring {
+                task: anon_label(&store, &run, got.job, CANCEL),
+                code: mk(CANCEL_REFACTORED),
+            },
+            SubmittedRefactoring {
+                task: anon_label(&store, &run, got.job, ABSORB),
+                code: mk(ABSORB_REFACTORED),
+            },
+        ];
+        for p in &progs {
+            assert!(p.code.len() < MAX_PROGRAM_LEN, "{}", p.code.len());
+        }
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![SubmittedAbstraction {
+                name: "collapse_stack".into(),
+                code: COLLAPSE_STACK_ABS.into(),
+            }],
+            progs,
+            None,
+            20,
+        )
+        .unwrap();
+        let done = big_stack(move || {
+            let r = check_pending(&store, &run, &v);
+            let logs = store.log(&run).unwrap();
+            if let Some(l) = logs.iter().find(|r| r.kind == LogKind::Abstraction) {
+                eprintln!("REPORT {}", &l.text[..l.text.len().min(3000)]);
+            }
+            (r, store.state(&run).unwrap().abstractions_pending())
+        });
+        assert_eq!(done.0.unwrap().checked, 1);
+        assert_eq!(done.1, 0);
+    }
+
+    /// After an accepted abstraction: a second round, naming, the next
+    /// iteration's batches, and its finish all still work, and replay agrees.
+    #[test]
+    fn adv_accept_then_next_iteration() {
+        for run_stitch in [false, true] {
+            let mut cfg = base_config(Some(LlmAbstractionSettings {
+                rounds: 2,
+                max_proposals: 3,
+                min_tasks: 2,
+                run_stitch,
+            }));
+            cfg.autodoc = true;
+            cfg.lambda = Lambda::new(0.5).unwrap();
+            let (dir, store, run, v) = three(cfg);
+            let lib0 = store.state(&run).unwrap().library().len();
+            eprintln!("run_stitch={run_stitch} library after it0: {lib0}");
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![SubmittedAbstraction {
+                    name: "collapse_stack".into(),
+                    code: COLLAPSE_STACK_ABS.into(),
+                }],
+                vec![
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, MERGE),
+                        code: MERGE_REFACTORED.into(),
+                    },
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, CANCEL),
+                        code: CANCEL_REFACTORED.into(),
+                    },
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, ABSORB),
+                        code: ABSORB_REFACTORED.into(),
+                    },
+                ],
+                None,
+                20,
+            )
+            .unwrap();
+            assert_eq!(check_pending(&store, &run, &v).unwrap().checked, 1);
+            let st = store.state(&run).unwrap();
+            eprintln!(
+                "after round 0: lib {} pending {} names_pending {}",
+                st.library().len(),
+                st.abstractions_pending(),
+                st.names_pending()
+            );
+            // round 1: empty
+            let got = next_abstraction_job(&store, &run, "a", 30, &v)
+                .unwrap()
+                .job
+                .expect("round 1 job");
+            assert_eq!(got.round, 1);
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![],
+                vec![],
+                None,
+                40,
+            )
+            .unwrap();
+            assert_eq!(check_pending(&store, &run, &v).unwrap().checked, 1);
+            let st = store.state(&run).unwrap();
+            assert_eq!(st.abstractions_pending(), 0);
+            // naming
+            let mut now = 50;
+            while store.state(&run).unwrap().names_pending() > 0 {
+                let nj = next_naming_job(&store, &run, "n", now, &v).unwrap();
+                let job = nj
+                    .job
+                    .unwrap_or_else(|| panic!("naming job expected: {:?}", nj.wait));
+                crate::naming::submit_naming(
+                    &store,
+                    &run,
+                    "n",
+                    job.job,
+                    &job.token,
+                    &format!("named_{}", job.job),
+                    "does a thing",
+                )
+                .unwrap();
+                now += 10;
+            }
+            // batches of iteration 1
+            for i in 0..3 {
+                let w = format!("p{i}");
+                let nb = next_batch(&store, &run, &w, now, &v).unwrap();
+                let b = nb
+                    .batch
+                    .unwrap_or_else(|| panic!("batch expected: {:?}", nb.wait));
+                let task_name = store
+                    .state(&run)
+                    .unwrap()
+                    .batch(b.batch)
+                    .unwrap()
+                    .task
+                    .clone();
+                submit(
+                    &store,
+                    &run,
+                    b.batch,
+                    &w,
+                    &b.token,
+                    vec![collapse_ref(&task_name, true)],
+                    None,
+                    now + 1,
+                )
+                .unwrap();
+            }
+            check_pending(&store, &run, &v).unwrap();
+            let fin = finish_iteration(&store, &run, &mut InProcess);
+            eprintln!(
+                "finish it1: {:?}",
+                fin.as_ref()
+                    .map(|f| f.new_abstractions)
+                    .map_err(|e| e.to_string())
+            );
+            fin.unwrap();
+            let state = store.state(&run).unwrap();
+            eprintln!(
+                "after it1: lib {} pending {}",
+                state.library().len(),
+                state.abstractions_pending()
+            );
+            let fresh = Store::open(dir.path()).unwrap();
+            assert_eq!(fresh.state(&run).unwrap(), state);
+        }
+    }
+
+    /// Two checkers at once: one result, no error.
+    #[test]
+    fn adv_two_checkers_race() {
+        let (_dir, store, run, v) = three(base_config(Some(settings(1, 3))));
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![SubmittedAbstraction {
+                name: "collapse_stack".into(),
+                code: COLLAPSE_STACK_ABS.into(),
+            }],
+            vec![
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, MERGE),
+                    code: MERGE_REFACTORED.into(),
+                },
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, CANCEL),
+                    code: CANCEL_REFACTORED.into(),
+                },
+            ],
+            None,
+            20,
+        )
+        .unwrap();
+        let dirp = _dir.path().to_owned();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    let dirp = dirp.clone();
+                    let run = run.clone();
+                    s.spawn(move || {
+                        let store = Store::open(&dirp).unwrap();
+                        check_pending(&store, &run, &VerifierCache::default())
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        eprintln!("{results:?}");
+        let checked: usize = results.iter().map(|r| r.as_ref().unwrap().checked).sum();
+        assert_eq!(checked, 1);
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.log_count(LogKind::Abstraction), 1);
+        assert_eq!(state.library().len(), 1);
+    }
+
+    /// Blind arm: the abstractor's own next reply should not say whether its
+    /// bundle was accepted. This fails: `names_pending` in the Wait counts
+    /// the entries its bundle added.
+    #[test]
+    fn adv_wait_reply_does_not_tell_acceptance() {
+        let mut seen = Vec::new();
+        for accept in [true, false] {
+            let mut cfg = base_config(Some(settings(1, 3)));
+            cfg.autodoc = true;
+            let (_d, store, run, v) = three(cfg);
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            let progs = if accept {
+                vec![
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, MERGE),
+                        code: MERGE_REFACTORED.into(),
+                    },
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, CANCEL),
+                        code: CANCEL_REFACTORED.into(),
+                    },
+                    SubmittedRefactoring {
+                        task: anon_label(&store, &run, got.job, ABSORB),
+                        code: ABSORB_REFACTORED.into(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![SubmittedAbstraction {
+                    name: "collapse_stack".into(),
+                    code: COLLAPSE_STACK_ABS.into(),
+                }],
+                progs,
+                None,
+                20,
+            )
+            .unwrap();
+            check_pending(&store, &run, &v).unwrap();
+            let wait = next_abstraction_job(&store, &run, "a", 30, &v)
+                .unwrap()
+                .wait
+                .unwrap();
+            eprintln!("accepted={accept}: {wait:?}");
+            seen.push(wait);
+        }
+        assert_eq!(seen[0], seen[1], "the reply differs with acceptance");
+    }
+
+    /// Programs and abstractions that spin or allocate: the round still ends.
+    #[test]
+    fn adv_spinning_and_hungry_programs_end_round() {
+        let (_dir, store, run, v) = three(base_config(Some(settings(1, 8))));
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let abs = vec![
+            SubmittedAbstraction {
+                name: "spin".into(),
+                code: "let spin n = bfix n (fun self k -> self (k + 1)) 0".into(),
+            },
+            SubmittedAbstraction {
+                name: "hog".into(),
+                code: "let hog n = array_tabulate n (fun i -> [i; i; i])".into(),
+            },
+            SubmittedAbstraction {
+                name: "grow".into(),
+                code: "let grow n = foldl (fun acc i -> append acc acc) [1] (range 0 n)".into(),
+            },
+        ];
+        let mut progs = Vec::new();
+        for t in [MERGE, CANCEL, ABSORB] {
+            let label = anon_label(&store, &run, got.job, t);
+            for body in [
+                "spin 1000000000000",
+                "hog 1000000000000",
+                "grow 80",
+                "array_size (hog 50000000)",
+            ] {
+                progs.push(SubmittedRefactoring {
+                    task: label.clone(),
+                    code: format!("let solve xs = let _ = {body} in xs"),
+                });
+            }
+        }
+        submit_abstractions(&store, &run, got.job, "a", &got.token, abs, progs, None, 20).unwrap();
+        let t = std::time::Instant::now();
+        let done = check_pending(&store, &run, &v).unwrap();
+        eprintln!("took {:?}", t.elapsed());
+        let logs = store.log(&run).unwrap();
+        let text = &logs
+            .iter()
+            .find(|r| r.kind == LogKind::Abstraction)
+            .unwrap()
+            .text;
+        eprintln!("REPORT {}", &text[..text.len().min(3000)]);
+        assert_eq!(done.checked, 1);
+        assert_eq!(store.state(&run).unwrap().abstractions_pending(), 0);
+    }
+
+    const GATED: &str = "dominance/weighted-inversions";
+
+    fn one_round_two_tasks(cfg: RunConfig) -> (TempDir, Store, RunId, VerifierCache) {
+        setup_after_it0(
+            cfg,
+            &[MERGE, CANCEL],
+            &[
+                (MERGE, collapse_ref(MERGE, true)),
+                (CANCEL, collapse_ref(CANCEL, true)),
+            ],
+        )
+    }
+
+    fn report_of(store: &Store, run: &RunId) -> AbstractionCheckReport {
+        let logs = store.log(run).unwrap();
+        let text = &logs
+            .iter()
+            .find(|r| r.kind == LogKind::Abstraction)
+            .unwrap()
+            .text;
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// A validation that fails or panics ends the round with a rejection
+    /// that says why, and does not leave the submission pending.
+    #[test]
+    fn adv_validation_that_fails_or_panics_ends_the_round() {
+        type Boxed = Box<Validate<'static>>;
+        let cases: [(Boxed, &str); 2] = [
+            (
+                Box::new(|_| Err(Refused::State("the validator broke".to_owned()))),
+                "the validator broke",
+            ),
+            (
+                Box::new(|_| panic!("boom in validation")),
+                "boom in validation",
+            ),
+        ];
+        for (validate, why) in cases {
+            let (_d, store, run, v) = one_round_two_tasks(base_config(Some(settings(1, 3))));
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![SubmittedAbstraction {
+                    name: "collapse_stack".into(),
+                    code: COLLAPSE_STACK_ABS.into(),
+                }],
+                Vec::new(),
+                None,
+                20,
+            )
+            .unwrap();
+            let done = check_pending_abstraction_with(&store, &run, &*validate).unwrap();
+            assert_eq!(done.checked, 1);
+            let state = store.state(&run).unwrap();
+            assert_eq!(state.abstractions_pending(), 0);
+            assert_eq!(state.pending_abstraction_check(), None);
+            assert!(state.library().is_empty());
+            let report = report_of(&store, &run);
+            assert!(!report.accepted);
+            assert!(report.refactor.is_none());
+            assert!(report.error.as_deref().unwrap().contains(why), "{report:?}");
+            // The proposer is no longer held.
+            assert!(next_batch(&store, &run, "p", 30, &v)
+                .unwrap()
+                .batch
+                .is_some());
+        }
+    }
+
+    /// A refactored program that passes its task's examples but not its gate
+    /// is turned away, unless the run skips the gate.
+    #[test]
+    fn adv_gate_turns_away_a_refactored_program() {
+        for skip_gate in [false, true] {
+            let mut cfg = base_config(Some(settings(1, 3)));
+            cfg.skip_gate = skip_gate;
+            let (_d, store, run, v) = setup_after_it0(
+                cfg,
+                &[GATED, MERGE],
+                &[
+                    (GATED, collapse_ref(GATED, true)),
+                    (MERGE, collapse_ref(MERGE, true)),
+                ],
+            );
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![SubmittedAbstraction {
+                    name: "collapse_stack".into(),
+                    code: COLLAPSE_STACK_ABS.into(),
+                }],
+                vec![SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, GATED),
+                    code: format!(
+                        "{}\nlet solve xs = weighted_inversions_naive xs\n",
+                        dc_tasks::families::dominance::SOURCE
+                    ),
+                }],
+                None,
+                20,
+            )
+            .unwrap();
+            check_pending(&store, &run, &v).unwrap();
+            let report = report_of(&store, &run);
+            if skip_gate {
+                assert!(report.program_errors.is_empty(), "{report:?}");
+            } else {
+                assert_eq!(report.program_errors.len(), 1, "{report:?}");
+                assert_eq!(report.program_errors[0].stage, "run");
+                assert!(
+                    report.program_errors[0].error.contains("large input"),
+                    "{report:?}"
+                );
+            }
+        }
+    }
+
+    /// The run's `max_memory` is the limit of a refactored program's checks.
+    #[test]
+    fn adv_max_memory_limits_a_refactored_program() {
+        let low = 32 << 20;
+        assert!(low < dc_tasks::harness::DEFAULT_MAX_MEMORY);
+        for (max_memory, expected) in [
+            (low, "memory limit"),
+            (dc_tasks::harness::DEFAULT_MAX_MEMORY, "wrong output"),
+        ] {
+            let mut cfg = base_config(Some(settings(1, 3)));
+            cfg.max_memory = max_memory;
+            let (_d, store, run, v) = one_round_two_tasks(cfg);
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            submit_abstractions(
+                &store,
+                &run,
+                got.job,
+                "a",
+                &got.token,
+                vec![SubmittedAbstraction {
+                    name: "hog".into(),
+                    code: "let hog n = array_tabulate n (fun i -> [i; i; i])".into(),
+                }],
+                vec![SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, MERGE),
+                    code: "let solve xs = let _ = array_size (hog 200000) in 0 :: xs".into(),
+                }],
+                None,
+                20,
+            )
+            .unwrap();
+            check_pending(&store, &run, &v).unwrap();
+            let report = report_of(&store, &run);
+            assert_eq!(report.program_errors.len(), 1, "{report:?}");
+            assert!(
+                report.program_errors[0].error.contains(expected),
+                "{max_memory}: {report:?}"
+            );
+        }
+    }
+
+    /// The labels `task_0`, `task_1`, ... do not follow the run's task order
+    /// in every job, and each job lists every eligible task once.
+    #[test]
+    fn adv_task_labels_are_shuffled() {
+        let mut shuffled = false;
+        for seed in 0..8 {
+            let mut cfg = base_config(Some(settings(1, 3)));
+            cfg.seed = seed;
+            let (_d, store, run, v) = three(cfg);
+            let got = next_abstraction_job(&store, &run, "a", 10, &v)
+                .unwrap()
+                .job
+                .unwrap();
+            let state = store.state(&run).unwrap();
+            let listed = state.abstraction_job(got.job).unwrap().tasks.clone();
+            let mut sorted = listed.clone();
+            sorted.sort();
+            let mut all = state.tasks().to_vec();
+            all.sort();
+            assert_eq!(sorted, all);
+            shuffled |= listed != state.tasks();
+        }
+        assert!(shuffled, "no seed gave an order other than the run's");
+    }
+
+    /// A claim file left for a job that no longer waits is removed by the
+    /// next check.
+    #[test]
+    fn adv_a_stale_claim_file_is_removed() {
+        let (_d, store, run, v) = one_round_two_tasks(base_config(Some(settings(1, 3))));
+        drop(store.try_claim_abstraction_check(&run, 5).unwrap().unwrap());
+        assert_eq!(store.abstraction_check_claims(&run).unwrap(), vec![5]);
+        check_pending(&store, &run, &v).unwrap();
+        assert!(store.abstraction_check_claims(&run).unwrap().is_empty());
+    }
+
+    /// An abstraction that passes a computed argument to an earlier
+    /// abstraction, which uses that parameter in a loop, has the argument
+    /// bound once in its stored term (D35).
+    #[test]
+    fn adv_d35_binds_arguments_inside_a_proposed_abstraction() {
+        let mut env = CandidateEnv::new(&[], dc_tasks::harness::DEFAULT_MAX_MEMORY).unwrap();
+        env.add_abstraction("add_all", "let add_all tag xs = map (fun x -> x + tag) xs")
+            .unwrap();
+        let caller = env
+            .add_abstraction("add_len", "let add_len k xs = add_all (length xs + k) xs")
+            .unwrap();
+        eprintln!("TERM {}", caller.term);
+        assert!(!caller.term.contains("(lib_0 ("), "{}", caller.term);
+    }
 }

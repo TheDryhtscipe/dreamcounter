@@ -702,7 +702,9 @@ fn finish(
     for check in 0..=COMMIT_TRIES {
         // Written only to the journal the step read, and only if the run
         // is where the step read it. The frontiers and the library change
-        // only when an iteration ends, so they are as the step read them.
+        // when an iteration ends and when an abstraction round is checked
+        // (D44). An iteration cannot end while a round is pending, so they
+        // are as the step read them.
         let wrote = store.commit_to(run, journal, |state| -> Result<_, FinishError> {
             // Read under the run's lock, at each attempt: a step with no
             // programs for Stitch starts no worker, and a cancel may come

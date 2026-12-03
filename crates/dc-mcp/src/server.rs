@@ -360,6 +360,9 @@ pub struct RunStatus {
     /// (decision D40).
     pub skip_gate: bool,
     /// Optional settings for pull-based LLM abstraction jobs (decision D44).
+    /// Left out when the run has none, as in a status recorded before the
+    /// setting existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_abstractions: Option<LlmAbstractionSettings>,
     /// How many definitions wait for a naming result. While any does, no
     /// batch is issued.
