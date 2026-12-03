@@ -71,7 +71,7 @@ To run the format, lint, and test checks that CI runs, run:
 scripts/gate.sh
 ```
 
-CI also builds the API documentation with `cargo doc --workspace --no-deps --locked` and runs the workspace tests across parallel shards (`scripts/test-shard.sh`).
+The gate and CI both run the workspace tests as parallel shards (`scripts/test-shard.sh`). CI also builds the API documentation with `cargo doc --workspace --no-deps --locked`.
 
 To run the throughput benchmark, run:
 
