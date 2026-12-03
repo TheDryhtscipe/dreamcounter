@@ -1186,6 +1186,30 @@ fn reusable_cost_priority(cost: &ProgramCost) -> Option<u8> {
     }
 }
 
+/// The time one submission's growth sweeps may take in all. It counts only
+/// the time inside [`SweepBudget::spend`]: the examples and gates of the
+/// submission's programs run between the sweeps, and must not use up the
+/// budget of the programs after them.
+struct SweepBudget {
+    left: Duration,
+}
+
+impl SweepBudget {
+    fn new(budget: Duration) -> SweepBudget {
+        SweepBudget { left: budget }
+    }
+
+    /// Runs `work`, which gets a test of whether the budget has run out,
+    /// and takes the time `work` took off the budget.
+    fn spend<T>(&mut self, work: impl FnOnce(&mut dyn FnMut() -> bool) -> T) -> T {
+        let started = Instant::now();
+        let deadline = started + self.left;
+        let done = work(&mut || Instant::now() >= deadline);
+        self.left = self.left.saturating_sub(started.elapsed());
+        done
+    }
+}
+
 /// Validates one pending abstraction submission snapshot and produces the
 /// atomic `(Event::AbstractionChecked, Event::Logged)` pair.
 fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<CheckEvents, Failure> {
@@ -1251,10 +1275,7 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<CheckEv
     // 3. Compile, D35-bind, verify examples/gate, and measure growth sweeps
     //    (reusing known baseline costs for identical expansions) for each
     //    refactored program.
-    // The budget counts only the time the sweeps take. The examples and
-    // gates of the submission's programs run in the same loop, and must not
-    // use up the budget of the programs after them.
-    let mut budget_left = budget;
+    let mut sweeps = SweepBudget::new(budget);
     let mut refactored: Vec<RefactoredProgram> = Vec::new();
     let mut verified_costs: Vec<ProgramCost> = Vec::new();
     let mut program_errors: Vec<ProgramCheckError> = Vec::new();
@@ -1294,19 +1315,9 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<CheckEv
                     }
                     fallback => {
                         let measured = match &extended_verifier {
-                            Some(v) => {
-                                let started = Instant::now();
-                                let deadline = started + budget_left;
-                                let measured = measure_program(
-                                    v,
-                                    real_task,
-                                    &stored,
-                                    &mut || Instant::now() >= deadline,
-                                    OUT_OF_TIME,
-                                );
-                                budget_left = budget_left.saturating_sub(started.elapsed());
-                                measured
-                            }
+                            Some(v) => sweeps.spend(|out_of_time| {
+                                measure_program(v, real_task, &stored, out_of_time, OUT_OF_TIME)
+                            }),
                             None => ProgramCost::NotMeasured {
                                 reason: "no valid proposed abstractions to measure against"
                                     .to_owned(),

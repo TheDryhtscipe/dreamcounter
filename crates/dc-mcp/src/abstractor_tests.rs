@@ -2411,7 +2411,7 @@ mod adv {
 mod rev2 {
     use super::*;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn settings() -> LlmAbstractionSettings {
         LlmAbstractionSettings {
@@ -2549,92 +2549,25 @@ mod rev2 {
         assert_eq!(state.library().len(), 1);
     }
 
-    /// A slow program early in the submission must not use up the
-    /// sweep budget of the programs after it.
+    /// Time between two sweeps does not count against the sweep budget, and
+    /// time inside a sweep does.
     #[test]
-    fn rev2_slow_examples_do_not_use_the_sweep_budget() {
-        let (_d, store, run, _v) = two();
-        let v = VerifierCache::default();
-        let got = next_abstraction_job(&store, &run, "a", 10, &v)
-            .unwrap()
-            .job
-            .unwrap();
-        let merge = anon_label(&store, &run, got.job, MERGE);
-        let cancel = anon_label(&store, &run, got.job, CANCEL);
-        submit_abstractions(
-            &store,
-            &run,
-            got.job,
-            "a",
-            &got.token,
-            vec![
-                SubmittedAbstraction {
-                    name: "collapse_stack".into(),
-                    code: COLLAPSE_STACK_ABS.into(),
-                },
-                SubmittedAbstraction {
-                    name: "spin".into(),
-                    code: "let spin n = bfix n (fun self k -> self (k + 1)) 0".into(),
-                },
-            ],
-            vec![
-                SubmittedRefactoring {
-                    task: merge.clone(),
-                    code: "let solve xs = let _ = spin 1000000000000 in xs".into(),
-                },
-                SubmittedRefactoring {
-                    task: merge,
-                    code: MERGE_REFACTORED.into(),
-                },
-                SubmittedRefactoring {
-                    task: cancel,
-                    code: CANCEL_REFACTORED.into(),
-                },
-            ],
-            None,
-            20,
-        )
-        .unwrap();
-        let budget = Duration::from_millis(
-            std::env::var("REV2_BUDGET_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1500),
-        );
-        let t = Instant::now();
-        let done = check_pending_abstraction_with_budget(&store, &run, &v, budget).unwrap();
-        let took = t.elapsed();
-        assert_eq!(done.checked, 1);
-        let state = store.state(&run).unwrap();
-        let mut costs = Vec::new();
-        for task in [MERGE, CANCEL] {
-            for m in state.frontier(task).unwrap() {
-                let kind = match &m.cost {
-                    Some(ProgramCost::Measured { .. }) => "Measured".to_owned(),
-                    Some(ProgramCost::NotMeasured { reason }) => format!("NotMeasured({reason})"),
-                    Some(other) => format!("{other:?}").chars().take(40).collect(),
-                    None => "None".to_owned(),
-                };
-                let uses_new = m.program.contains("lib_") || m.program.contains("#");
-                eprintln!(
-                    "REV2 {task} uses_lib={uses_new} cost={kind} prog={}",
-                    &m.program[..m.program.len().min(60)]
-                );
-                costs.push(kind);
-            }
-        }
-        eprintln!(
-            "REV2 budget {budget:?}, check took {took:?}, library {}",
-            state.library().len()
-        );
-        assert!(
-            took > budget,
-            "the slow program did not outlast the budget; raise its cost"
-        );
-        assert_eq!(state.library().len(), 1);
-        assert!(
-            !costs.iter().any(|c| c.starts_with("NotMeasured")),
-            "a program after the slow one was not measured: {costs:?}"
-        );
+    fn rev2_sweep_budget_counts_only_time_inside_a_sweep() {
+        let budget = Duration::from_secs(3600);
+        let mut sweeps = SweepBudget::new(budget);
+        assert!(!sweeps.spend(|out_of_time| out_of_time()));
+        // As when a slow program's examples run between two sweeps.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(sweeps.left > budget - Duration::from_millis(50));
+
+        let mut sweeps = SweepBudget::new(Duration::from_millis(20));
+        let ran_out = sweeps.spend(|out_of_time| {
+            std::thread::sleep(Duration::from_millis(40));
+            out_of_time()
+        });
+        assert!(ran_out);
+        assert_eq!(sweeps.left, Duration::ZERO);
+        // With nothing left, the next sweep is out of time at once.
+        assert!(sweeps.spend(|out_of_time| out_of_time()));
     }
 }
