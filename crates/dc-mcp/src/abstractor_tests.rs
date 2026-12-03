@@ -2570,4 +2570,98 @@ mod rev2 {
         // With nothing left, the next sweep is out of time at once.
         assert!(sweeps.spend(|out_of_time| out_of_time()));
     }
+
+    /// Submits a bundle that the real validation accepts, and gives back
+    /// what is needed to check it.
+    fn good_bundle_pending() -> (TempDir, Store, RunId, VerifierCache, u64) {
+        let (d, store, run, v) = two();
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![SubmittedAbstraction {
+                name: "collapse_stack".into(),
+                code: COLLAPSE_STACK_ABS.into(),
+            }],
+            vec![
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, MERGE),
+                    code: MERGE_REFACTORED.into(),
+                },
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, CANCEL),
+                    code: CANCEL_REFACTORED.into(),
+                },
+            ],
+            None,
+            20,
+        )
+        .unwrap();
+        (d, store, run, v, got.job)
+    }
+
+    /// The real validation, on a snapshot whose library does not load, fails
+    /// as a setup failure: the submission stays pending.
+    #[test]
+    fn rev2_a_library_that_does_not_load_is_a_setup_failure() {
+        let (_d, store, run, _v, job) = good_bundle_pending();
+        let failed = check_pending_abstraction_with(&store, &run, &|snap| {
+            let mut broken = snap.clone();
+            broken.library.push(LibraryEntry {
+                arity: 0,
+                term: "(not a term".to_owned(),
+                name: None,
+                doc: None,
+            });
+            validate_snapshot(&broken, Duration::from_secs(600))
+        });
+        assert!(
+            matches!(&failed, Err(Refused::State(why)) if why.contains("library entry 0")),
+            "{failed:?}"
+        );
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.pending_abstraction_check(), Some(job));
+        assert_eq!(state.log_count(LogKind::Abstraction), 0);
+    }
+
+    /// The real validation, on a snapshot with a frontier member that
+    /// `validate_refactoring` refuses, ends the round with a rejection.
+    #[test]
+    fn rev2_a_validate_refactoring_error_ends_the_round() {
+        let (_d, store, run, _v, _job) = good_bundle_pending();
+        let done = check_pending_abstraction_with(&store, &run, &|snap| {
+            let mut broken = snap.clone();
+            let members = broken.frontiers.get_mut(MERGE).unwrap();
+            members[0].program = "(lib_99 1)".to_owned();
+            validate_snapshot(&broken, Duration::from_secs(600))
+        })
+        .unwrap();
+        assert_eq!(done.checked, 1);
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.abstractions_pending(), 0);
+        assert!(state.library().is_empty());
+        assert_eq!(state.log_count(LogKind::Abstraction), 1);
+        let logs = store.log(&run).unwrap();
+        let text = &logs
+            .iter()
+            .find(|r| r.kind == LogKind::Abstraction)
+            .unwrap()
+            .text;
+        let report: AbstractionCheckReport = serde_json::from_str(text).unwrap();
+        assert!(!report.accepted);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("refactoring validation failed"),
+            "{report:?}"
+        );
+    }
 }

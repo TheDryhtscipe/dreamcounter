@@ -942,6 +942,7 @@ fn resolve_task_label<'a>(label: &str, task_map: &'a [String]) -> Option<&'a str
 
 /// Snapshot read under the run's lock for validating one pending abstraction
 /// submission without holding the lock.
+#[derive(Clone)]
 struct PendingSnapshot {
     job: u64,
     iteration: u64,
@@ -1013,8 +1014,11 @@ enum Failure {
     /// submission, so the submission stays pending and a later check tries
     /// again, as for a batch's submissions.
     Setup(Refused),
-    /// Validation failed on the bundle itself, in words. Trying again would
-    /// fail the same way, so the round ends with the bundle rejected.
+    /// `validate_refactoring` or the load of the extended library failed, in
+    /// words. Trying again would fail the same way, so the round ends with
+    /// the bundle rejected. `validate_refactoring` also checks the run's
+    /// library and frontiers before the bundle, so the cause is not always
+    /// in the bundle; the setup has loaded the same library by then.
     Bundle(String),
 }
 
@@ -1058,7 +1062,7 @@ fn unvalidated(snap: &PendingSnapshot, why: String) -> (Event, Event) {
 /// the submission stays pending. A [`Failure::Bundle`] or a panic gives a
 /// rejection that says why, so that a bundle the server cannot validate does
 /// not hold the run for good. A panic may have a cause outside the bundle;
-/// the server cannot tell, and says so on standard error.
+/// the server cannot tell. It writes each such rejection to standard error.
 fn validate_or_reject(
     snap: &PendingSnapshot,
     validate: &Validate<'_>,
