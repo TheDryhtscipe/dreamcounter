@@ -33,6 +33,7 @@
 //!    leaving them unchanged on rejection while advancing the round.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -1002,7 +1003,26 @@ pub fn check_pending_abstraction(
 type CheckEvents = (Event, Event);
 
 /// What validates a pending submission from its snapshot.
-type Validate<'a> = dyn Fn(&PendingSnapshot) -> Result<CheckEvents, Refused> + 'a;
+type Validate<'a> = dyn Fn(&PendingSnapshot) -> Result<CheckEvents, Failure> + 'a;
+
+/// Why a pending submission could not be validated.
+#[derive(Debug)]
+enum Failure {
+    /// The server could not set up the check: the run's library, the
+    /// prelude, or a task of the run did not load. The cause is not in the
+    /// submission, so the submission stays pending and a later check tries
+    /// again, as for a batch's submissions.
+    Setup(Refused),
+    /// Validation failed on the bundle itself, in words. Trying again would
+    /// fail the same way, so the round ends with the bundle rejected.
+    Bundle(String),
+}
+
+impl From<Refused> for Failure {
+    fn from(e: Refused) -> Failure {
+        Failure::Setup(e)
+    }
+}
 
 /// The events that end `snap`'s round with its bundle rejected because the
 /// server could not validate it, for the reason `why`.
@@ -1034,25 +1054,37 @@ fn unvalidated(snap: &PendingSnapshot, why: String) -> (Event, Event) {
     (checked_event, log_event)
 }
 
-/// Validates `snap` with `validate`. If `validate` fails or panics, the
-/// result is a rejection that says why: validation reads only the snapshot,
-/// so trying again would fail the same way, and the round would never end.
-fn validate_or_reject(snap: &PendingSnapshot, validate: &Validate<'_>) -> (Event, Event) {
-    match panic::catch_unwind(AssertUnwindSafe(|| validate(snap))) {
-        Ok(Ok(events)) => events,
-        Ok(Err(e)) => unvalidated(snap, format!("the submission could not be validated: {e}")),
+/// Validates `snap` with `validate`. A [`Failure::Setup`] is an error, and
+/// the submission stays pending. A [`Failure::Bundle`] or a panic gives a
+/// rejection that says why, so that a bundle the server cannot validate does
+/// not hold the run for good. A panic may have a cause outside the bundle;
+/// the server cannot tell, and says so on standard error.
+fn validate_or_reject(
+    snap: &PendingSnapshot,
+    validate: &Validate<'_>,
+) -> Result<CheckEvents, Refused> {
+    let why = match panic::catch_unwind(AssertUnwindSafe(|| validate(snap))) {
+        Ok(Ok(events)) => return Ok(events),
+        Ok(Err(Failure::Setup(e))) => return Err(e),
+        Ok(Err(Failure::Bundle(why))) => {
+            format!("the submission could not be validated: {why}")
+        }
         Err(payload) => {
             let why = payload
                 .downcast_ref::<&str>()
                 .map(|s| (*s).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_default();
-            unvalidated(
-                snap,
-                format!("the server failed while validating the submission: {why}"),
-            )
+            format!("the server failed while validating the submission: {why}")
         }
-    }
+    };
+    // Standard error may be closed.
+    let _ = writeln!(
+        std::io::stderr(),
+        "dc-mcp: abstraction job {} ends its round rejected: {why}",
+        snap.job
+    );
+    Ok(unvalidated(snap, why))
 }
 
 /// Checks any pending abstraction submission of `run` with `budget` for
@@ -1115,8 +1147,14 @@ fn check_pending_abstraction_with(
 
     // Run full validation without holding the run's lock, releasing freed
     // heap memory afterwards (mirroring batch checks).
-    let (checked_event, log_event) =
-        crate::blocking::releasing(|| validate_or_reject(&snap, validate));
+    let validated = crate::blocking::releasing(|| validate_or_reject(&snap, validate));
+    let (checked_event, log_event) = match validated {
+        Ok(events) => events,
+        Err(e) => {
+            claim.release();
+            return Err(e);
+        }
+    };
 
     let wrote: Option<bool> = store.commit_to(run, journal, |state| -> Result<_, Refused> {
         let still = state.pending_abstraction_check() == Some(snap.job)
@@ -1150,7 +1188,7 @@ fn reusable_cost_priority(cost: &ProgramCost) -> Option<u8> {
 
 /// Validates one pending abstraction submission snapshot and produces the
 /// atomic `(Event::AbstractionChecked, Event::Logged)` pair.
-fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event, Event), Refused> {
+fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<CheckEvents, Failure> {
     let mut env = CandidateEnv::new(&snap.library, snap.max_memory)?;
 
     // 1. Compile, D35-bind, type, and expand each proposed abstraction.
@@ -1175,7 +1213,7 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event,
     let extended_verifier = if !valid_proposals.is_empty() {
         Some(
             Verifier::new(&env.extended_entries, snap.max_memory)
-                .map_err(|e| Refused::State(format!("extended library failed to load: {e}")))?,
+                .map_err(|e| Failure::Bundle(format!("extended library failed to load: {e}")))?,
         )
     } else {
         None
@@ -1360,7 +1398,7 @@ fn validate_snapshot(snap: &PendingSnapshot, budget: Duration) -> Result<(Event,
         min_tasks: snap.min_tasks,
     };
     let outcome = validate_refactoring(input, &cfg)
-        .map_err(|e| Refused::State(format!("refactoring validation failed: {e}")))?;
+        .map_err(|e| Failure::Bundle(format!("refactoring validation failed: {e}")))?;
 
     // 5. Build atomic commit events.
     let accepted = outcome.report.accepted;

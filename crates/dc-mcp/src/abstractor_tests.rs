@@ -2067,9 +2067,9 @@ mod adv {
         assert_eq!(state.library().len(), 1);
     }
 
-    /// Blind arm: the abstractor's own next reply should not say whether its
-    /// bundle was accepted. This fails: `names_pending` in the Wait counts
-    /// the entries its bundle added.
+    /// Blind arm: the abstractor's own next reply does not say whether its
+    /// bundle was accepted. The run's `names_pending` would: it counts the
+    /// entries the bundle added.
     #[test]
     fn adv_wait_reply_does_not_tell_acceptance() {
         let mut seen = Vec::new();
@@ -2200,14 +2200,14 @@ mod adv {
         serde_json::from_str(text).unwrap()
     }
 
-    /// A validation that fails or panics ends the round with a rejection
+    /// A validation that fails on the bundle or panics ends the round with a rejection
     /// that says why, and does not leave the submission pending.
     #[test]
     fn adv_validation_that_fails_or_panics_ends_the_round() {
         type Boxed = Box<Validate<'static>>;
         let cases: [(Boxed, &str); 2] = [
             (
-                Box::new(|_| Err(Refused::State("the validator broke".to_owned()))),
+                Box::new(|_| Err(Failure::Bundle("the validator broke".to_owned()))),
                 "the validator broke",
             ),
             (
@@ -2309,7 +2309,8 @@ mod adv {
         }
     }
 
-    /// The run's `max_memory` is the limit of a refactored program's checks.
+    /// The run's `max_memory` is the limit when a refactored program runs its
+    /// task's examples.
     #[test]
     fn adv_max_memory_limits_a_refactored_program() {
         let low = 32 << 20;
@@ -2402,5 +2403,238 @@ mod adv {
             .unwrap();
         eprintln!("TERM {}", caller.term);
         assert!(!caller.term.contains("(lib_0 ("), "{}", caller.term);
+    }
+}
+
+/// Tests that came out of the second review: what a failed check costs, and
+/// the fixes that had no test.
+mod rev2 {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn settings() -> LlmAbstractionSettings {
+        LlmAbstractionSettings {
+            rounds: 1,
+            max_proposals: 3,
+            min_tasks: 2,
+            run_stitch: false,
+        }
+    }
+
+    fn two() -> (TempDir, Store, RunId, VerifierCache) {
+        setup_after_it0(
+            base_config(Some(settings())),
+            &[MERGE, CANCEL],
+            &[
+                (MERGE, collapse_ref(MERGE, true)),
+                (CANCEL, collapse_ref(CANCEL, true)),
+            ],
+        )
+    }
+
+    /// `let big x = let a1 = (x, x) in let a2 = (a1, a1) in ... in <tail>`.
+    fn pairs(n: usize, tail_is_x: bool) -> String {
+        let mut s = String::from("let big x =\n  let a0 = (x, x) in\n");
+        for i in 1..=n {
+            s.push_str(&format!("  let a{i} = (a{}, a{}) in\n", i - 1, i - 1));
+        }
+        if tail_is_x {
+            s.push_str(&format!("  let _ = a{n} in x\n"));
+        } else {
+            s.push_str(&format!("  a{n}\n"));
+        }
+        s
+    }
+
+    /// A whole check of a small submission whose abstraction has a type that
+    /// doubles 60 times: does the round end?
+    #[test]
+    fn rev2_doubling_type_submission_ends_the_round() {
+        let (_d, store, run, v) = two();
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let code = pairs(60, true);
+        assert!(code.len() < 2000, "{}", code.len());
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![SubmittedAbstraction {
+                name: "big".into(),
+                code,
+            }],
+            Vec::new(),
+            None,
+            20,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let r = check_pending(&store, &run, &v).map(|c| c.checked);
+                let _ = tx.send((r, store.state(&run).unwrap().abstractions_pending()));
+            })
+            .unwrap();
+        match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok((r, pending)) => {
+                assert_eq!(r.unwrap(), 1);
+                assert_eq!(pending, 0);
+            }
+            Err(_) => panic!(
+                "the check of a 1.5 kB submission still runs after 120 s; the round is pending"
+            ),
+        }
+    }
+
+    /// A check that cannot be set up, for a cause outside the submission,
+    /// leaves the submission pending. A later check validates it.
+    #[test]
+    fn rev2_a_setup_failure_keeps_the_submission_pending() {
+        let (_d, store, run, v) = two();
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![SubmittedAbstraction {
+                name: "collapse_stack".into(),
+                code: COLLAPSE_STACK_ABS.into(),
+            }],
+            vec![
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, MERGE),
+                    code: MERGE_REFACTORED.into(),
+                },
+                SubmittedRefactoring {
+                    task: anon_label(&store, &run, got.job, CANCEL),
+                    code: CANCEL_REFACTORED.into(),
+                },
+            ],
+            None,
+            20,
+        )
+        .unwrap();
+        let failed = check_pending_abstraction_with(&store, &run, &|_| {
+            Err(Failure::Setup(Refused::State(
+                "the prelude does not load".to_owned(),
+            )))
+        });
+        assert!(
+            matches!(&failed, Err(Refused::State(why)) if why.contains("does not load")),
+            "{failed:?}"
+        );
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.abstractions_pending(), 1);
+        assert_eq!(state.pending_abstraction_check(), Some(got.job));
+        assert!(store
+            .log(&run)
+            .unwrap()
+            .iter()
+            .all(|r| r.kind != LogKind::Abstraction));
+
+        assert_eq!(check_pending(&store, &run, &v).unwrap().checked, 1);
+        let state = store.state(&run).unwrap();
+        assert_eq!(state.abstractions_pending(), 0);
+        assert_eq!(state.library().len(), 1);
+    }
+
+    /// A slow program early in the submission must not use up the
+    /// sweep budget of the programs after it.
+    #[test]
+    fn rev2_slow_examples_do_not_use_the_sweep_budget() {
+        let (_d, store, run, _v) = two();
+        let v = VerifierCache::default();
+        let got = next_abstraction_job(&store, &run, "a", 10, &v)
+            .unwrap()
+            .job
+            .unwrap();
+        let merge = anon_label(&store, &run, got.job, MERGE);
+        let cancel = anon_label(&store, &run, got.job, CANCEL);
+        submit_abstractions(
+            &store,
+            &run,
+            got.job,
+            "a",
+            &got.token,
+            vec![
+                SubmittedAbstraction {
+                    name: "collapse_stack".into(),
+                    code: COLLAPSE_STACK_ABS.into(),
+                },
+                SubmittedAbstraction {
+                    name: "spin".into(),
+                    code: "let spin n = bfix n (fun self k -> self (k + 1)) 0".into(),
+                },
+            ],
+            vec![
+                SubmittedRefactoring {
+                    task: merge.clone(),
+                    code: "let solve xs = let _ = spin 1000000000000 in xs".into(),
+                },
+                SubmittedRefactoring {
+                    task: merge,
+                    code: MERGE_REFACTORED.into(),
+                },
+                SubmittedRefactoring {
+                    task: cancel,
+                    code: CANCEL_REFACTORED.into(),
+                },
+            ],
+            None,
+            20,
+        )
+        .unwrap();
+        let budget = Duration::from_millis(
+            std::env::var("REV2_BUDGET_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1500),
+        );
+        let t = Instant::now();
+        let done = check_pending_abstraction_with_budget(&store, &run, &v, budget).unwrap();
+        let took = t.elapsed();
+        assert_eq!(done.checked, 1);
+        let state = store.state(&run).unwrap();
+        let mut costs = Vec::new();
+        for task in [MERGE, CANCEL] {
+            for m in state.frontier(task).unwrap() {
+                let kind = match &m.cost {
+                    Some(ProgramCost::Measured { .. }) => "Measured".to_owned(),
+                    Some(ProgramCost::NotMeasured { reason }) => format!("NotMeasured({reason})"),
+                    Some(other) => format!("{other:?}").chars().take(40).collect(),
+                    None => "None".to_owned(),
+                };
+                let uses_new = m.program.contains("lib_") || m.program.contains("#");
+                eprintln!(
+                    "REV2 {task} uses_lib={uses_new} cost={kind} prog={}",
+                    &m.program[..m.program.len().min(60)]
+                );
+                costs.push(kind);
+            }
+        }
+        eprintln!(
+            "REV2 budget {budget:?}, check took {took:?}, library {}",
+            state.library().len()
+        );
+        assert!(
+            took > budget,
+            "the slow program did not outlast the budget; raise its cost"
+        );
+        assert_eq!(state.library().len(), 1);
+        assert!(
+            !costs.iter().any(|c| c.starts_with("NotMeasured")),
+            "a program after the slow one was not measured: {costs:?}"
+        );
     }
 }

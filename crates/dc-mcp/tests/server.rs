@@ -2738,8 +2738,8 @@ let collapse_stack redex replace xs =
     operator.kill();
 }
 
-/// Adversarial review test (not part of the change): every other tool is
-/// refused on the abstractor's server even when called with valid arguments.
+/// Every other tool is refused on the abstractor's server even when called
+/// with valid arguments.
 #[test]
 fn adv_abstractor_lockdown_with_valid_arguments() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -2808,4 +2808,91 @@ fn adv_abstractor_lockdown_with_valid_arguments() {
         .call("dc_run_status", json!({ "run": "zzz" }))
         .is_err());
     abstractor.kill();
+}
+
+/// The arguments the lockdown test uses are valid on the
+/// servers that do have each tool, so a refusal there is the lockdown's.
+#[test]
+fn rev2_lockdown_arguments_are_valid_where_the_tool_exists() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    operator
+        .call(
+            "dc_create_run",
+            json!({
+                "run": "a-run", "seed": 5, "proposals_per_task": 1, "frontier_size": 2,
+                "tasks": ["collapse/merge", "collapse/cancel"],
+                "llm_abstractions": { "rounds": 1 }
+            }),
+        )
+        .unwrap();
+    let mut proposer = Client::start_proposer(dir.path(), "a-run");
+    let mut namer = Client::start_namer(dir.path(), "a-run");
+    let mut bad = Vec::new();
+    for (who, tool, args) in [
+        (1, "dc_next_batch", json!({ "worker": "w" })),
+        (
+            1,
+            "dc_submit",
+            json!({ "worker": "w", "batch": 0, "token": "t", "programs": ["let solve xs = xs"] }),
+        ),
+        (2, "dc_next_naming_job", json!({ "worker": "w" })),
+        (
+            2,
+            "dc_submit_naming",
+            json!({ "worker": "w", "job": 0, "token": "t", "name": "n", "doc": "d" }),
+        ),
+        (0, "dc_run_status", json!({ "run": "a-run" })),
+        (0, "dc_list_runs", json!({})),
+        (0, "dc_frontiers", json!({ "run": "a-run" })),
+        (0, "dc_library", json!({ "run": "a-run" })),
+        (0, "dc_proposal_stats", json!({ "run": "a-run" })),
+        (0, "dc_diversity", json!({ "run": "a-run" })),
+        (0, "dc_check_pending", json!({ "run": "a-run" })),
+        (0, "dc_finish_iteration", json!({ "run": "a-run" })),
+        (0, "dc_add_note", json!({ "run": "a-run", "text": "x" })),
+        (
+            0,
+            "dc_create_run",
+            json!({ "run": "zzz", "seed": 1, "proposals_per_task": 1, "frontier_size": 2, "tasks": ["collapse/merge"] }),
+        ),
+    ] {
+        let client = match who {
+            0 => &mut operator,
+            1 => &mut proposer,
+            _ => &mut namer,
+        };
+        let resp = client.raw_request("tools/call", json!({ "name": tool, "arguments": args }));
+        let short: String = resp.to_string().chars().take(160).collect();
+        eprintln!("REV2 {tool}: {short}");
+        if resp.get("error").is_some() {
+            bad.push(tool);
+        }
+    }
+    assert!(bad.is_empty(), "arguments not valid for: {bad:?}");
+}
+
+/// `dc_run_status` has no `llm_abstractions` key for a
+/// run without the setting, and has it for a run with it.
+#[test]
+fn rev2_run_status_leaves_llm_abstractions_out_when_off() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut operator = Client::start(dir.path());
+    let off = operator
+        .call(
+            "dc_create_run",
+            json!({ "run": "off", "seed": 1, "proposals_per_task": 1, "frontier_size": 2, "tasks": ["collapse/merge"] }),
+        )
+        .unwrap();
+    let on = operator
+        .call(
+            "dc_create_run",
+            json!({ "run": "on", "seed": 1, "proposals_per_task": 1, "frontier_size": 2, "tasks": ["collapse/merge"], "llm_abstractions": { "rounds": 1, "min_tasks": 1 } }),
+        )
+        .unwrap();
+    assert!(
+        off.as_object().unwrap().get("llm_abstractions").is_none(),
+        "{off}"
+    );
+    assert!(on["llm_abstractions"].is_object(), "{on}");
 }
