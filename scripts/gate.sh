@@ -1,17 +1,38 @@
 #!/usr/bin/env bash
-# Local gate: the same checks CI runs.
+# Local gate: the format and lint checks CI runs, and the tests the
+# branch's changes can affect.
 #
-# The tests run as the shards of scripts/test-shard.sh, all at the same
-# time, as CI runs them in parallel jobs. Together the shards run every
-# test of `cargo test --workspace --locked`. Each shard's output is kept in
-# a file and printed whole, in the order the shards are listed, once that
-# shard and those before it have ended. The gate waits for every shard,
-# then fails if any shard failed.
+# The format and lint checks cover the whole workspace. CI runs every
+# test. The gate runs the tests scripts/gate-packages.sh names: those of
+# the packages the branch's changes can affect, or every test. GATE_FULL=1
+# asks for every test.
+#
+# Every test: the shards of scripts/test-shard.sh, all at the same time, as
+# CI runs them in parallel jobs. Each shard's output is kept in a file and
+# printed whole, in the order the shards are listed, once that shard and
+# those before it have ended. The gate waits for every shard, then fails if
+# any shard failed.
+#
+# Some packages: `cargo test` on those packages, with no test left out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="-D warnings"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked
+scripts/affected-packages-test.sh
+scripts/gate-packages-test.sh
+
+packages=$(scripts/gate-packages.sh)
+if [[ "$packages" != all ]]; then
+    read -r -a names <<<"$packages"
+    args=()
+    for name in "${names[@]}"; do args+=(-p "$name"); done
+    echo "gate: testing only ${names[*]}; GATE_FULL=1 tests every package"
+    cargo test --locked "${args[@]}"
+    echo "gate: passed for ${names[*]}"
+    exit 0
+fi
+echo "gate: testing every package"
 # Build once, so that the shards do not wait on each other's builds.
 cargo test --workspace --locked --no-run
 

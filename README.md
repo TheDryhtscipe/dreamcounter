@@ -65,13 +65,25 @@ The project lead starts every proposer launch (decision D11). To run the loop:
 
 The toolchain is pinned in `rust-toolchain.toml`.
 
-To run the format, lint, and test checks that CI runs, run:
+To run the format and lint checks that CI runs, and the tests that your changes can affect, run:
 
 ```bash
 scripts/gate.sh
 ```
 
-The gate and CI both run the workspace tests as parallel shards (`scripts/test-shard.sh`). CI also builds the API documentation with `cargo doc --workspace --no-deps --locked`.
+The gate compares your files with `origin/main`. It tests the packages with changed files and the packages that depend on them. It tests every package in these cases:
+
+- A changed file is outside `crates/` and `docs/`.
+- `dc-tasks` is one of the packages to test.
+- No changed file is in a package.
+
+To test every package, run:
+
+```bash
+GATE_FULL=1 scripts/gate.sh
+```
+
+When the gate tests every package, it runs the tests as parallel shards (`scripts/test-shard.sh`), as CI does. CI tests every package. CI also builds the API documentation with `cargo doc --workspace --no-deps --locked`.
 
 To run the throughput benchmark, run:
 
