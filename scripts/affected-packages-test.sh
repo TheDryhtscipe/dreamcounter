@@ -3,7 +3,8 @@
 # gives paths and says what the answer must be: exactly, or which packages
 # it must and must not name. The checks rely on these facts of the
 # workspace: dc-propose depends on dc-mcp, dc-mcp on dc-tasks, dc-tasks on
-# dc-core, and neither dc-tasks nor dc-core depends on dc-mcp.
+# dc-core, and neither dc-tasks nor dc-core depends on dc-mcp. dc-tasks
+# depends on dc-surface only as a dev dependency.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 failures=0
@@ -50,6 +51,8 @@ names "dc-mcp dc-propose" "dc-tasks dc-core dc-eval" crates/dc-mcp/src/lib.rs
 names "dc-propose" "dc-mcp dc-tasks dc-core" crates/dc-propose/src/main.rs
 names "dc-tasks dc-mcp dc-propose" "dc-core dc-eval" crates/dc-tasks/tests/chains.rs
 names "dc-core dc-tasks dc-mcp dc-propose" "" crates/dc-core/src/lib.rs
+# A dev dependency counts: the tests of dc-tasks use dc-surface.
+names "dc-surface dc-tasks" "dc-core" crates/dc-surface/src/lib.rs
 # Several packages: the answer covers each.
 names "dc-bench dc-propose" "dc-mcp dc-tasks" crates/dc-bench/src/main.rs crates/dc-propose/Cargo.toml
 # docs/ affects nothing, alone or beside a package.
@@ -78,6 +81,20 @@ exactly all docsx/a.md
 # A last line without its newline still counts.
 got=$(printf 'docs/a.md\nCargo.lock' | scripts/affected-packages.sh)
 [[ "$got" == all ]] || fail "a last line without a newline: got '$got', not 'all'"
+
+# If cargo fails, even after it prints a line, the script fails.
+stub=$(mktemp -d)
+trap 'rm -rf "$stub"' EXIT
+real=$(command -v cargo)
+cat >"$stub/cargo" <<STUB
+#!/usr/bin/env bash
+"$real" "\$@" | head -n 1
+exit 1
+STUB
+chmod +x "$stub/cargo"
+if got=$(echo crates/dc-core/src/lib.rs | PATH="$stub:$PATH" scripts/affected-packages.sh 2>/dev/null); then
+    fail "cargo failed: got '$got', not a failure"
+fi
 
 if [[ "$failures" -ne 0 ]]; then
     echo "affected-packages-test: $failures failures" >&2

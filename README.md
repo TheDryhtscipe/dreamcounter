@@ -71,9 +71,11 @@ To run the format and lint checks that CI runs, and the tests that your changes 
 scripts/gate.sh
 ```
 
-The gate compares your files with `origin/main`. It tests the packages with changed files and the packages that depend on them. It tests every package in these cases:
+The gate compares your files with the commit where your branch left `origin/main`. It tests the packages with changed files and the packages that depend on them. It tests every package in these cases:
 
 - A changed file is outside `crates/` and `docs/`.
+- A changed file is under `crates/` and in no package.
+- Your branch and `origin/main` have no commit in common.
 - `dc-tasks` is one of the packages to test.
 - No changed file is in a package.
 

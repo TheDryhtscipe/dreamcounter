@@ -11,6 +11,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -r Cargo.toml Cargo.lock rust-toolchain.toml crates scripts "$tmp"
 cd "$tmp"
+# Use the new repository even if the caller's environment names another
+# (GIT_DIR and the like, as git sets them for its hooks).
+# shellcheck disable=SC2046
+unset $(command git rev-parse --local-env-vars)
 git() { command git -c user.name=test -c user.email=test@example.invalid "$@"; }
 git init -q
 git add -A
