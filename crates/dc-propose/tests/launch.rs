@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use dc_mcp::state::{Arm, Event, LibraryEntry, RunConfig, RunId, StitchSettings};
+use dc_mcp::state::{
+    Arm, Event, FrontierMember, LibraryEntry, LlmAbstractionSettings, RunConfig, RunId,
+    StitchSettings,
+};
 use dc_mcp::store::Store;
 use serde_json::{json, Value};
 
@@ -16,6 +19,8 @@ const NEXT: &str = "mcp__dc__dc_next_batch";
 const SUBMIT: &str = "mcp__dc__dc_submit";
 const NEXT_NAMING: &str = "mcp__dc__dc_next_naming_job";
 const SUBMIT_NAMING: &str = "mcp__dc__dc_submit_naming";
+const NEXT_ABSTRACTION: &str = "mcp__dc__dc_next_abstraction_job";
+const SUBMIT_ABSTRACTIONS: &str = "mcp__dc__dc_submit_abstractions";
 
 /// The fake `claude`. Each call records its arguments (NUL-separated), its
 /// working directory and what that directory holds, then plays the first
@@ -66,6 +71,17 @@ impl Fixture {
     /// A fixture whose run has `pending` library functions waiting to be
     /// named (autodoc on if there are any).
     fn with_names_pending(pending: usize) -> Self {
+        Fixture::with_pending(0, pending)
+    }
+
+    /// A fixture whose run has `rounds` abstraction rounds pending.
+    fn with_abstractions_pending(rounds: u32) -> Self {
+        Fixture::with_pending(rounds, 0)
+    }
+
+    /// A fixture whose run has `abstraction_rounds` pending abstraction
+    /// rounds and `names_pending` library functions waiting to be named.
+    fn with_pending(abstraction_rounds: u32, names_pending: usize) -> Self {
         let root = tempfile::tempdir().unwrap();
         for d in ["fake", "fake/queue", "state", "logs"] {
             fs::create_dir(root.path().join(d)).unwrap();
@@ -77,8 +93,14 @@ impl Fixture {
         fixture.set_default(&submitted(0));
         let store = Store::open(&fixture.path("state")).unwrap();
         let run = RunId::new("r1").unwrap();
+        let llm_abstractions = (abstraction_rounds > 0).then_some(LlmAbstractionSettings {
+            rounds: abstraction_rounds,
+            max_proposals: 3,
+            min_tasks: 1,
+            run_stitch: false,
+        });
         let config = RunConfig {
-            autodoc: pending > 0,
+            autodoc: names_pending > 0,
             arm: Arm::Blind,
             library_learning: true,
             max_memory: 512 << 20,
@@ -100,13 +122,33 @@ impl Fixture {
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
-            llm_abstractions: None,
+            llm_abstractions,
         };
         store
             .create_run(&run, config, vec!["collapse/merge".into()])
             .unwrap();
-        if pending > 0 {
-            let entries = (0..pending)
+        if abstraction_rounds > 0 {
+            store
+                .append(
+                    &run,
+                    vec![
+                        Event::FrontierSet {
+                            task: "collapse/merge".into(),
+                            members: vec![FrontierMember {
+                                program: "(lam $0)".into(),
+                                cost: None,
+                            }],
+                        },
+                        Event::IterationFinished {
+                            iteration: 0,
+                            used: 0,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        if names_pending > 0 {
+            let entries = (0..names_pending)
                 .map(|_| LibraryEntry {
                     arity: 1,
                     term: "(lam $0)".into(),
@@ -1387,4 +1429,669 @@ fn a_naming_session_that_asks_again_while_it_holds_a_job_failed_and_the_launch_g
             "batch:submitted"
         ]
     );
+}
+
+const ABS_HELD: &str = "the current abstraction round is held by another job";
+const ABS_NONE: &str = "no abstraction job is pending";
+
+fn abstraction_init() -> String {
+    init(
+        &[NEXT_ABSTRACTION, SUBMIT_ABSTRACTIONS],
+        json!([{"name": "dc", "status": "connected"}]),
+        MODEL,
+        "@CWD@",
+    )
+}
+
+/// A batch session told that `count` abstraction rounds are pending.
+fn abstractions_pending_batch(count: u64) -> Vec<String> {
+    vec![
+        good_init(),
+        tool_use("t1", NEXT, json!({"worker": "w"})),
+        tool_result(
+            "t1",
+            &json!({"batch": null, "wait": {
+                "reason": "new library abstractions are being proposed",
+                "retry_after_seconds": 5,
+                "names_pending": 0,
+                "abstractions_pending": count
+            }})
+            .to_string(),
+            false,
+        ),
+        result("NO_BATCH"),
+    ]
+}
+
+/// A naming session told that `abstractions` rounds are pending, while
+/// `names` functions are also unnamed.
+fn abstractions_pending_naming(abstractions: u64, names: u64) -> Vec<String> {
+    vec![
+        naming_init(),
+        tool_use("t1", NEXT_NAMING, json!({"worker": "w"})),
+        tool_result(
+            "t1",
+            &json!({"job": null, "wait": {
+                "reason": "new library abstractions are being proposed",
+                "retry_after_seconds": 5,
+                "names_pending": names,
+                "abstractions_pending": abstractions
+            }})
+            .to_string(),
+            false,
+        ),
+        result("NO_JOB"),
+    ]
+}
+
+/// An abstraction session that takes `job` and submits `abs` abstractions and
+/// `progs` refactored programs.
+fn abstracted(job: u64, abs: u64, progs: u64) -> Vec<String> {
+    vec![
+        abstraction_init(),
+        tool_use("t1", NEXT_ABSTRACTION, json!({"worker": "w"})),
+        tool_result(
+            "t1",
+            &json!({"job": {"job": job, "token": "ab", "round": 0, "lease_seconds": 1800,
+                            "prompt": "propose abstractions"}, "wait": null})
+            .to_string(),
+            false,
+        ),
+        tool_use(
+            "t2",
+            SUBMIT_ABSTRACTIONS,
+            json!({"job": job, "token": "ab", "abstractions": [], "programs": [], "model": MODEL}),
+        ),
+        tool_result(
+            "t2",
+            &json!({"job": job, "abstractions_received": abs, "programs_received": progs})
+                .to_string(),
+            false,
+        ),
+        result(&format!("ABSTRACTED {job}")),
+    ]
+}
+
+/// An abstraction session that finds no job, with `abstractions_pending` as
+/// the wait says.
+fn no_abstraction_job(reason: &str, abstractions_pending: u64) -> Vec<String> {
+    vec![
+        abstraction_init(),
+        tool_use("t1", NEXT_ABSTRACTION, json!({"worker": "w"})),
+        tool_result(
+            "t1",
+            &json!({"job": null, "wait": {
+                "reason": reason,
+                "retry_after_seconds": 60,
+                "names_pending": 0,
+                "abstractions_pending": abstractions_pending
+            }})
+            .to_string(),
+            false,
+        ),
+        result("NO_JOB"),
+    ]
+}
+
+#[test]
+fn the_launch_runs_abstraction_rounds_before_batches() {
+    let f = Fixture::with_abstractions_pending(1);
+    f.queue("1", &abstracted(0, 1, 2));
+    let out = f.run(&["--sessions", "3", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(summary["abstractions_pending_at_start"], 1);
+    assert_eq!(summary["names_pending_at_start"], 0);
+    assert_eq!(
+        kinds(&summary),
+        [
+            "abstraction:abstracted",
+            "batch:submitted",
+            "batch:submitted"
+        ]
+    );
+    let session = &summary["sessions"][0];
+    assert_eq!(session["job"], 0);
+    assert_eq!(session["abstractions_received"], 1);
+    assert_eq!(session["programs_received"], 2);
+    assert_eq!(session["next_abstraction_job_calls"], 1);
+    assert_eq!(session["submit_abstractions_calls"], 1);
+    assert_eq!(session["leased_jobs"], json!([0]));
+
+    let calls = f.calls();
+    assert_eq!(calls.len(), 3);
+    for (i, call) in calls.iter().enumerate() {
+        let args = f.argv(call);
+        let mut allowed = values_after(&args, "--allowedTools");
+        allowed.sort_unstable();
+        assert!(!args.contains(&"--disallowedTools".to_owned()), "{args:?}");
+        let brief = value_after(&args, "--system-prompt");
+        let worker = summary["sessions"][i]["worker"].as_str().unwrap();
+        assert!(brief.contains(worker), "{brief}");
+        let config_path = value_after(&args, "--mcp-config");
+        assert!(
+            config_path.ends_with(&format!("{worker}.mcp.json")),
+            "{config_path}"
+        );
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
+        let state = f.path("state").canonicalize().unwrap();
+        let mode = if i == 0 { "--abstractor" } else { "--proposer" };
+        assert_eq!(
+            config["mcpServers"]["dc"]["args"],
+            json!(["--state-dir", state.to_str().unwrap(), mode, "r1"]),
+            "session {i}"
+        );
+        if i == 0 {
+            assert_eq!(allowed, [NEXT_ABSTRACTION, SUBMIT_ABSTRACTIONS]);
+            assert!(brief.contains("dc_next_abstraction_job"), "{brief}");
+            assert!(brief.contains("dc_submit_abstractions"), "{brief}");
+            assert!(brief.contains(MODEL), "{brief}");
+            assert!(!brief.contains("dc_next_batch"), "{brief}");
+            assert!(!brief.contains("naming"), "{brief}");
+        } else {
+            assert_eq!(allowed, [NEXT, SUBMIT]);
+            assert!(!brief.contains("abstraction"), "{brief}");
+        }
+    }
+}
+
+#[test]
+fn abstraction_rounds_run_before_naming_when_both_are_pending_at_start() {
+    let f = Fixture::with_pending(1, 1);
+    f.queue("1", &abstracted(0, 1, 1));
+    f.queue("2", &names_pending(1));
+    f.queue("3", &named(0));
+    let out = f.run(&["--sessions", "4", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(summary["abstractions_pending_at_start"], 1);
+    assert_eq!(summary["names_pending_at_start"], 1);
+    assert_eq!(
+        kinds(&summary),
+        [
+            "abstraction:abstracted",
+            "batch:names_pending",
+            "naming:named",
+            "batch:submitted"
+        ]
+    );
+}
+
+#[test]
+fn abstraction_rounds_run_one_at_a_time_even_with_parallel_workers() {
+    let f = Fixture::with_abstractions_pending(2);
+    f.queue("1", &slow(abstracted(0, 1, 1), 1));
+    f.queue("2", &slow(abstracted(1, 0, 0), 1));
+    let out = f.run(&["--sessions", "4", "--parallel", "4"]);
+    assert!(out.status.success(), "{out:?}");
+    let summary = f.summary();
+    let got = kinds(&summary);
+    assert_eq!(
+        got,
+        [
+            "abstraction:abstracted",
+            "abstraction:abstracted",
+            "batch:submitted",
+            "batch:submitted"
+        ]
+    );
+    let calls = f.calls();
+    assert_eq!(calls.len(), 4);
+    // Rounds are serial (D44): each abstraction session ran alone.
+    assert_eq!(f.read(&format!("fake/conc.{}", calls[0])).trim(), "1");
+    assert_eq!(f.read(&format!("fake/conc.{}", calls[1])).trim(), "1");
+    assert!(f.argv(&calls[2]).iter().any(|a| a == NEXT));
+}
+
+#[test]
+fn abstractions_that_become_pending_during_batches_run_before_more_batches() {
+    let f = Fixture::new();
+    f.queue("1", &submitted(0));
+    f.queue("2", &abstractions_pending_batch(1));
+    f.queue("3", &abstracted(0, 1, 1));
+    let out = f.run(&["--sessions", "4", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(
+        kinds(&summary),
+        [
+            "batch:submitted",
+            "batch:abstractions_pending",
+            "abstraction:abstracted",
+            "batch:submitted"
+        ]
+    );
+    assert_eq!(summary["sessions"][1]["abstractions_pending"], 1);
+}
+
+#[test]
+fn abstractions_that_become_pending_during_naming_switch_to_abstraction() {
+    let f = Fixture::with_names_pending(2);
+    // Both abstractions_pending and names_pending are > 0: abstractions win.
+    f.queue("1", &abstractions_pending_naming(1, 2));
+    f.queue("2", &abstracted(0, 0, 0));
+    f.queue("3", &names_pending(2));
+    f.queue("4", &named(0));
+    f.queue("5", &named(1));
+    let out = f.run(&["--sessions", "6", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        kinds(&f.summary()),
+        [
+            "naming:abstractions_pending",
+            "abstraction:abstracted",
+            "batch:names_pending",
+            "naming:named",
+            "naming:named",
+            "batch:submitted"
+        ]
+    );
+}
+
+#[test]
+fn an_abstraction_session_that_finds_nothing_to_abstract_starts_batches_again() {
+    let f = Fixture::new();
+    f.queue("1", &abstractions_pending_batch(2));
+    f.queue("2", &no_abstraction_job(ABS_NONE, 0));
+    let out = f.run(&["--sessions", "3", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        kinds(&f.summary()),
+        [
+            "batch:abstractions_pending",
+            "abstraction:nothing_to_abstract",
+            "batch:submitted"
+        ]
+    );
+}
+
+#[test]
+fn the_launch_stops_when_the_abstraction_round_is_held_elsewhere() {
+    let f = Fixture::new();
+    f.queue("1", &abstractions_pending_batch(1));
+    f.queue("2", &no_abstraction_job(ABS_HELD, 1));
+    let out = f.run(&["--sessions", "5", "--parallel", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(f.calls().len(), 2);
+    let summary = f.summary();
+    assert_eq!(
+        kinds(&summary),
+        ["batch:abstractions_pending", "abstraction:abstraction_held"]
+    );
+    assert_eq!(
+        summary["sessions"][1]["detail"],
+        format!("{ABS_HELD}; ask again in 60 s")
+    );
+}
+
+#[test]
+fn an_abstraction_session_with_the_batch_tools_is_stopped() {
+    let f = Fixture::with_abstractions_pending(1);
+    // The default transcript's init shows the batch tools.
+    let out = f.run(&["--sessions", "3", "--parallel", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(kinds(&summary), ["abstraction:lockdown"]);
+    let detail = summary["sessions"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains(NEXT), "{detail}");
+}
+
+#[test]
+fn an_abstraction_session_with_the_naming_tools_is_stopped() {
+    let f = Fixture::with_abstractions_pending(1);
+    f.queue("1", &named(0));
+    let out = f.run(&["--sessions", "3", "--parallel", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(kinds(&summary), ["abstraction:lockdown"]);
+    let detail = summary["sessions"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains(NEXT_NAMING), "{detail}");
+}
+
+#[test]
+fn an_abstraction_session_with_a_large_first_request_is_stopped() {
+    let f = Fixture::with_abstractions_pending(1);
+    let mut lines = abstracted(0, 0, 0);
+    lines[1] = asking("t1", NEXT_ABSTRACTION, json!({"worker": "w"}), 5000);
+    lines.insert(2, "@SLEEP 30".to_owned());
+    f.queue("1", &lines);
+    let out = f.run(&["--sessions", "2", "--parallel", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(kinds(&summary), ["abstraction:lockdown"]);
+    let detail = summary["sessions"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("5000"), "{detail}");
+}
+
+#[test]
+fn an_abstraction_session_that_leaves_files_fails_the_lockdown() {
+    let f = Fixture::with_abstractions_pending(1);
+    let mut lines = abstracted(0, 0, 0);
+    lines.insert(1, "@TOUCH scratch.txt".to_owned());
+    f.queue("1", &lines);
+    let out = f.run(&["--sessions", "2", "--parallel", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(kinds(&summary), ["abstraction:lockdown"]);
+    let detail = summary["sessions"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("scratch.txt"), "{detail}");
+}
+
+#[test]
+fn an_abstraction_session_killed_after_its_submission_was_taken_still_abstracted() {
+    let f = Fixture::with_abstractions_pending(1);
+    let mut lines = abstracted(3, 1, 2);
+    lines[5] = "@SLEEP 30".to_owned();
+    f.queue("1", &lines);
+    let out = f.run(&[
+        "--sessions",
+        "1",
+        "--session-timeout",
+        "2",
+        "--parallel",
+        "1",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let summary = f.summary();
+    assert_eq!(kinds(&summary), ["abstraction:abstracted"]);
+    assert_eq!(summary["sessions"][0]["job"], 3);
+    assert_eq!(summary["sessions"][0]["abstractions_received"], 1);
+    assert_eq!(summary["sessions"][0]["programs_received"], 2);
+    assert_eq!(summary["sessions"][0]["timed_out"], true);
+}
+
+#[test]
+fn abstractions_pending_from_an_earlier_phase_starts_no_abstraction_session() {
+    let f = Fixture::new();
+    f.queue("1", &abstractions_pending_batch(1));
+    f.queue("2", &slow(abstractions_pending_batch(1), 2));
+    f.queue("3", &abstracted(0, 0, 0));
+    f.set_default(&slow(submitted(0), 1));
+    let out = f.run(&["--sessions", "6", "--parallel", "2"]);
+    assert!(out.status.success(), "{out:?}");
+    let mut got = kinds(&f.summary());
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "abstraction:abstracted",
+            "batch:abstractions_pending",
+            "batch:abstractions_pending",
+            "batch:submitted",
+            "batch:submitted",
+            "batch:submitted"
+        ]
+    );
+}
+
+#[test]
+fn an_abstraction_session_that_asks_again_while_it_holds_a_job_failed_and_the_launch_goes_on() {
+    let f = Fixture::with_abstractions_pending(1);
+    f.queue(
+        "1",
+        &asks_again_while_holding(
+            NEXT_ABSTRACTION,
+            json!({"job": {"job": 0, "token": "ab", "round": 0, "lease_seconds": 1800,
+                           "prompt": "propose abstractions"}, "wait": null}),
+            json!({"job": null, "wait": {"reason": "you hold abstraction job 0",
+                                         "retry_after_seconds": 9, "names_pending": 0,
+                                         "abstractions_pending": 1}}),
+            abstraction_init(),
+        ),
+    );
+    f.queue("2", &abstracted(1, 0, 0));
+    let out = f.run(&["--sessions", "3", "--parallel", "1"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(
+        kinds(&f.summary()),
+        [
+            "abstraction:failed",
+            "abstraction:abstracted",
+            "batch:submitted"
+        ]
+    );
+}
+
+/// Locates the `dc-mcp` binary beside `dc-propose`, building it once if
+/// `cargo test -p dc-propose` ran without building `dc-mcp` first.
+fn dc_mcp_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let propose = PathBuf::from(env!("CARGO_BIN_EXE_dc-propose"));
+        let sibling = propose.parent().unwrap().join("dc-mcp");
+        if sibling.is_file() {
+            return sibling;
+        }
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build", "--quiet", "-p", "dc-mcp", "--bin", "dc-mcp", "--locked",
+            ])
+            .status()
+            .expect("cannot run cargo build --bin dc-mcp");
+        assert!(status.success(), "cargo build --bin dc-mcp failed");
+        assert!(
+            sibling.is_file(),
+            "dc-mcp binary missing at {}",
+            sibling.display()
+        );
+        sibling
+    })
+    .clone()
+}
+
+/// A fake `claude` written in Python that spawns the real `dc-mcp` binary
+/// from `--mcp-config`, discovers its tools via MCP `tools/list`, emits the
+/// Claude `init` event from those real tools, and exercises whichever mode
+/// `dc-mcp` is serving (`--abstractor` or `--proposer`).
+const REAL_MCP_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+
+args = sys.argv[1:]
+def flag_val(name):
+    i = args.index(name)
+    return args[i + 1]
+
+mcp_path = flag_val("--mcp-config")
+model = flag_val("--model")
+prompt = flag_val("--system-prompt")
+m = re.search(r'worker "([^"]+)"', prompt)
+worker = m.group(1) if m else "w"
+cwd = os.path.realpath(os.getcwd())
+
+with open(mcp_path) as f:
+    cfg = json.load(f)["mcpServers"]["dc"]
+
+proc = subprocess.Popen(
+    [cfg["command"], *cfg["args"]],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+
+req_id = 0
+def rpc(method, params=None):
+    global req_id
+    req_id += 1
+    msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"dc-mcp EOF on {method}: {proc.stderr.read()}")
+        resp = json.loads(line)
+        if resp.get("id") == req_id:
+            if "error" in resp:
+                raise RuntimeError(f"dc-mcp error on {method}: {resp['error']}")
+            return resp["result"]
+
+def notify(method, params=None):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg) + "\n")
+    proc.stdin.flush()
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def emit_tool_use(tid, name, inp):
+    emit({
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}],
+            "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 998,
+                "output_tokens": 30,
+            },
+        },
+    })
+
+def emit_tool_result(tid, res):
+    text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+    emit({
+        "type": "user",
+        "message": {
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": text,
+                "is_error": bool(res.get("isError", False)),
+            }]
+        },
+    })
+    return text
+
+rpc("initialize", {
+    "protocolVersion": "2024-11-05",
+    "capabilities": {},
+    "clientInfo": {"name": "fake-claude", "version": "0.1"},
+})
+notify("notifications/initialized")
+listed = rpc("tools/list")["tools"]
+tool_names = [t["name"] for t in listed]
+
+emit({
+    "type": "system",
+    "subtype": "init",
+    "cwd": cwd,
+    "tools": [f"mcp__dc__{n}" for n in tool_names],
+    "mcp_servers": [{"name": "dc", "status": "connected"}],
+    "model": model,
+    "plugins": [{"name": "cc-plugin-privacy", "path": "builtin", "source": "cc-plugin-privacy@builtin"}],
+})
+
+if "dc_next_abstraction_job" in tool_names:
+    inp = {"worker": worker}
+    emit_tool_use("t1", "mcp__dc__dc_next_abstraction_job", inp)
+    text = emit_tool_result("t1", rpc("tools/call", {"name": "dc_next_abstraction_job", "arguments": inp}))
+    reply = json.loads(text)
+    if reply.get("job") is not None:
+        job = reply["job"]
+        sub = {
+            "worker": worker,
+            "job": job["job"],
+            "token": job["token"],
+            "abstractions": [],
+            "programs": [],
+            "model": model,
+        }
+        emit_tool_use("t2", "mcp__dc__dc_submit_abstractions", sub)
+        emit_tool_result("t2", rpc("tools/call", {"name": "dc_submit_abstractions", "arguments": sub}))
+        summary_text = f"ABSTRACTED {job['job']}"
+    else:
+        summary_text = "NO_JOB"
+elif "dc_next_batch" in tool_names:
+    inp = {"worker": worker}
+    emit_tool_use("t1", "mcp__dc__dc_next_batch", inp)
+    text = emit_tool_result("t1", rpc("tools/call", {"name": "dc_next_batch", "arguments": inp}))
+    reply = json.loads(text)
+    if reply.get("batch") is not None:
+        batch = reply["batch"]
+        sub = {
+            "worker": worker,
+            "batch": batch["batch"],
+            "token": batch["token"],
+            "programs": ["let solve xs = xs"],
+            "model": model,
+        }
+        emit_tool_use("t2", "mcp__dc__dc_submit", sub)
+        emit_tool_result("t2", rpc("tools/call", {"name": "dc_submit", "arguments": sub}))
+        summary_text = f"SUBMITTED {batch['batch']}"
+    else:
+        summary_text = "NO_BATCH"
+else:
+    summary_text = "UNEXPECTED_TOOLS"
+
+proc.stdin.close()
+proc.wait(timeout=10)
+
+emit({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": summary_text,
+    "duration_ms": 500,
+    "num_turns": 2,
+    "total_cost_usd": 0.01,
+    "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40},
+})
+"#;
+
+#[test]
+fn abstractor_session_runs_end_to_end_against_real_dc_mcp_binary() {
+    let f = Fixture::with_abstractions_pending(1);
+    let claude = f.path("real_mcp_claude");
+    fs::write(&claude, REAL_MCP_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let dc_mcp = dc_mcp_binary();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dc-propose"))
+        .args(["--state-dir"])
+        .arg(f.path("state"))
+        .args(["--run", "r1", "--model", MODEL])
+        .arg("--dc-mcp")
+        .arg(&dc_mcp)
+        .arg("--claude")
+        .arg(&claude)
+        .arg("--log-dir")
+        .arg(f.path("logs"))
+        .args(["--sessions", "2", "--parallel", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "dc-propose failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary = f.summary();
+    assert_eq!(summary["abstractions_pending_at_start"], 1);
+    assert_eq!(
+        kinds(&summary),
+        ["abstraction:abstracted", "batch:submitted"]
+    );
+    assert_eq!(summary["sessions"][0]["job"], 0);
+    assert_eq!(summary["sessions"][0]["abstractions_received"], 0);
+    assert_eq!(summary["sessions"][0]["programs_received"], 0);
+    assert_eq!(summary["sessions"][0]["next_abstraction_job_calls"], 1);
+    assert_eq!(summary["sessions"][0]["submit_abstractions_calls"], 1);
+    assert_eq!(summary["sessions"][0]["leased_jobs"], json!([0]));
+    assert_eq!(summary["sessions"][1]["batch"], 0);
+    assert_eq!(summary["sessions"][1]["received"], 1);
+
+    let store = Store::open(&f.path("state")).unwrap();
+    let state = store.state(&RunId::new("r1").unwrap()).unwrap();
+    assert_eq!(state.abstractions_pending(), 0);
 }

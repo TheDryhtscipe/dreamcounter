@@ -6,8 +6,8 @@
 //! project or local settings (so no rules, hooks or installed plugins; Claude
 //! Code's built-in plugins still load), gets only an allowlisted environment,
 //! and has one MCP server: the run's proposer server, started in the session's
-//! kind's mode. A session is one of two kinds, and sees and may call only its
-//! kind's two tools:
+//! kind's mode. A session is one of three kinds, and sees and may call only
+//! its kind's two tools:
 //!
 //! - A batch session has `dc_next_batch` and `dc_submit`, from
 //!   `dc-mcp --proposer`. Its brief, which replaces Claude Code's default
@@ -17,26 +17,41 @@
 //! - A naming session has `dc_next_naming_job` and `dc_submit_naming`, from
 //!   `dc-mcp --namer`. Its brief tells it to take one naming job and answer it
 //!   with a name and a doc for the new library function (D23).
+//! - An abstraction session has `dc_next_abstraction_job` and
+//!   `dc_submit_abstractions`, from `dc-mcp --abstractor`. Its brief tells it
+//!   to take one abstraction job and propose library abstractions and
+//!   refactored programs (D44).
 //!
 //! The server in each mode lists and takes only that mode's two tools, so a
-//! session cannot see or call the other kind's tools. The session is allowed
+//! session cannot see or call another kind's tools. The session is allowed
 //! the two its server lists.
 //!
-//! When it is set up, the launcher reads from the state directory how many of
-//! the run's library functions wait to be named, as dc-mcp counts them (D23).
-//! It uses nothing else of the run, though the read replays the run's journal,
-//! and gives the sessions nothing of it. If some wait, the launch starts with
-//! naming sessions; otherwise with batch sessions. When a batch session's wait
-//! says that `names_pending` functions wait to be named (after the operator
-//! ends an iteration during the launch, say), the next sessions are naming
-//! sessions. Either way, at most that many naming sessions run at once. Fewer
-//! may, if naming sessions of an earlier phase are still running. Batch
-//! sessions start again once this launch has named that many, or a naming
-//! session finds nothing to name. A naming session that finds every function
-//! still to name held by a job stops new naming sessions until this launch's
-//! running ones have ended; if none is running, the launch stops, as it does
-//! when a batch session finds no batch. An outcome from a session started
-//! before the last such switch does not change what starts next.
+//! When it is set up, the launcher reads from the state directory how many
+//! abstraction rounds are pending (D44) and how many of the run's library
+//! functions wait to be named (D23), as dc-mcp counts them. It uses nothing
+//! else of the run, though the read replays the run's journal, and gives the
+//! sessions nothing of it. If abstraction rounds are pending, the launch
+//! starts with abstraction sessions; otherwise if functions wait to be named,
+//! it starts with naming sessions; otherwise with batch sessions. When a batch
+//! or naming session's wait says that `abstractions_pending` rounds are
+//! pending, the next sessions are abstraction sessions. Abstraction rounds
+//! run one after another (D44), so at most one abstraction session runs at
+//! once. Batch sessions start again once this launch has submitted that many
+//! abstraction rounds, or an abstraction session finds nothing to abstract;
+//! if unnamed library functions then wait (including new entries from an
+//! accepted abstraction), the next batch session hears `names_pending` and
+//! switches to naming sessions. When a batch session's wait says that
+//! `names_pending` functions wait to be named (with no abstraction rounds
+//! pending), the next sessions are naming sessions, at most that many at
+//! once (fewer may run if naming sessions of an earlier phase are still
+//! running). Batch sessions start again once this launch has named that many,
+//! or a naming session finds nothing to name. A naming session that finds
+//! every function still to name held by a job stops new naming sessions until
+//! this launch's running ones have ended; if none is running, the launch
+//! stops, as it does when an abstraction session finds the current round held
+//! with no abstraction session running, or when a batch session finds no
+//! batch. An outcome from a session started before the last such switch does
+//! not change what starts next.
 //!
 //! The launcher reads each session's stream-json transcript as it comes. The
 //! first event must be the session's `init` report, and it must show the
@@ -51,12 +66,13 @@
 //! summary of every session.
 //!
 //! The launcher does not create runs or finish iterations: those are the
-//! operator's tools. It starts sessions, of both kinds, until it has started
-//! the number asked for, or until a session finds no batch to take, or every
-//! function to name held with none of its own naming sessions running. Worker
-//! ids are unique, so "no batch" means every open slot is leased or being
-//! checked, and "held" means held by a job of another launch or of a session of
-//! this launch that has ended.
+//! operator's tools. It starts sessions, of all three kinds, until it has
+//! started the number asked for, or until a session finds no batch to take,
+//! the current abstraction round held with no abstraction session running, or
+//! every function to name held with none of its own naming sessions running.
+//! Worker ids are unique, so "no batch" means every open slot is leased or
+//! being checked, and "held" means held by a job of another launch, a job of
+//! a session of this launch that has ended, or a submission being checked.
 //!
 //! With the environment allowlisted, Claude Code 2.1.318 makes no scratch
 //! directory for a session outside the session's own directory.
@@ -93,6 +109,12 @@ pub const NEXT_NAMING_JOB: &str = "mcp__dc__dc_next_naming_job";
 /// The proposer's tool that takes a naming job's answer, as the session
 /// names it.
 pub const SUBMIT_NAMING: &str = "mcp__dc__dc_submit_naming";
+/// The abstractor's tool that hands out an abstraction job, as the session
+/// names it.
+pub const NEXT_ABSTRACTION_JOB: &str = "mcp__dc__dc_next_abstraction_job";
+/// The abstractor's tool that takes proposed abstractions and refactored
+/// programs, as the session names it.
+pub const SUBMIT_ABSTRACTIONS: &str = "mcp__dc__dc_submit_abstractions";
 /// The prefix of each session's directory name.
 pub const DIR_PREFIX: &str = "dc-proposer-";
 /// The environment variables a session gets, if the launcher has them.
@@ -119,6 +141,9 @@ pub enum Kind {
     Batch,
     /// It takes a naming job and answers it (D23).
     Naming,
+    /// It takes an abstraction job and proposes abstractions and refactored
+    /// programs (D44).
+    Abstraction,
 }
 
 impl Kind {
@@ -127,6 +152,7 @@ impl Kind {
         match self {
             Kind::Batch => "batch",
             Kind::Naming => "naming",
+            Kind::Abstraction => "abstraction",
         }
     }
 
@@ -136,6 +162,7 @@ impl Kind {
         match self {
             Kind::Batch => [NEXT_BATCH, SUBMIT],
             Kind::Naming => [NEXT_NAMING_JOB, SUBMIT_NAMING],
+            Kind::Abstraction => [NEXT_ABSTRACTION_JOB, SUBMIT_ABSTRACTIONS],
         }
     }
 
@@ -144,6 +171,7 @@ impl Kind {
         match self {
             Kind::Batch => brief(worker, model),
             Kind::Naming => naming_brief(worker),
+            Kind::Abstraction => abstraction_brief(worker, model),
         }
     }
 }
@@ -195,6 +223,15 @@ pub enum Outcome {
         /// What the server refused, and why.
         refused: Vec<String>,
     },
+    /// It took an abstraction job and the server received its submission (D44).
+    Abstracted {
+        /// The job.
+        job: u64,
+        /// How many abstractions the server received.
+        abstractions_received: u64,
+        /// How many refactored programs the server received.
+        programs_received: u64,
+    },
     /// The server had no batch for it.
     NoBatch {
         /// What the server said.
@@ -208,6 +245,14 @@ pub enum Outcome {
         /// How many functions have no naming result yet, as the server said.
         count: u64,
     },
+    /// The server had no batch or naming job for it because abstraction
+    /// rounds are pending. The next sessions are abstraction sessions.
+    AbstractionsPending {
+        /// What the server said.
+        detail: String,
+        /// How many abstraction rounds are pending, as the server said.
+        count: u64,
+    },
     /// The server had no naming job for it: no function waits to be named.
     /// The next sessions are batch sessions.
     NothingToName {
@@ -217,6 +262,18 @@ pub enum Outcome {
     /// The server had no naming job for it: every function still to name is
     /// held by another job.
     NamingHeld {
+        /// What the server said.
+        detail: String,
+    },
+    /// The server had no abstraction job for it: no abstraction round is
+    /// pending. The next sessions are batch sessions.
+    NothingToAbstract {
+        /// What the server said.
+        detail: String,
+    },
+    /// The server had no abstraction job for it: the current round is held
+    /// by another job or a submission is being checked.
+    AbstractionHeld {
         /// What the server said.
         detail: String,
     },
@@ -243,10 +300,14 @@ impl Outcome {
         match self {
             Outcome::Submitted { .. } => "submitted",
             Outcome::Named { .. } => "named",
+            Outcome::Abstracted { .. } => "abstracted",
             Outcome::NoBatch { .. } => "no_batch",
             Outcome::NamesPending { .. } => "names_pending",
+            Outcome::AbstractionsPending { .. } => "abstractions_pending",
             Outcome::NothingToName { .. } => "nothing_to_name",
             Outcome::NamingHeld { .. } => "naming_held",
+            Outcome::NothingToAbstract { .. } => "nothing_to_abstract",
+            Outcome::AbstractionHeld { .. } => "abstraction_held",
             Outcome::Lockdown { .. } => "lockdown",
             Outcome::Timeout => "timeout",
             Outcome::Interrupted => "interrupted",
@@ -260,10 +321,14 @@ impl Outcome {
             self,
             Outcome::Submitted { .. }
                 | Outcome::Named { .. }
+                | Outcome::Abstracted { .. }
                 | Outcome::NoBatch { .. }
                 | Outcome::NamesPending { .. }
+                | Outcome::AbstractionsPending { .. }
                 | Outcome::NothingToName { .. }
                 | Outcome::NamingHeld { .. }
+                | Outcome::NothingToAbstract { .. }
+                | Outcome::AbstractionHeld { .. }
         )
     }
 }
@@ -278,7 +343,8 @@ pub struct Session {
     /// How it ended.
     pub outcome: Outcome,
     /// Whether it was killed for running past its time (after it submitted,
-    /// if the outcome is [`Outcome::Submitted`]).
+    /// named, or abstracted, if the outcome is [`Outcome::Submitted`],
+    /// [`Outcome::Named`], or [`Outcome::Abstracted`]).
     pub timed_out: bool,
     /// The model it reported, if it reported one.
     pub model: Option<String>,
@@ -289,8 +355,8 @@ pub struct Session {
     /// work, then the one that takes the answer.
     pub calls: (u64, u64),
     /// The batches `dc_next_batch` gave it, or the jobs `dc_next_naming_job`
-    /// gave it, in order. Each stays held until its lease ends, whatever the
-    /// session did.
+    /// or `dc_next_abstraction_job` gave it, in order. Each stays held until
+    /// its lease ends, whatever the session did.
     pub leased: Vec<u64>,
     /// How long it ran, in milliseconds, as the launcher saw it.
     pub elapsed_ms: u64,
@@ -325,6 +391,11 @@ impl Session {
                 "submit_naming_calls",
                 "leased_jobs",
             ),
+            Kind::Abstraction => (
+                "next_abstraction_job_calls",
+                "submit_abstractions_calls",
+                "leased_jobs",
+            ),
         };
         s.insert(next.into(), json!(self.calls.0));
         s.insert(submit.into(), json!(self.calls.1));
@@ -340,13 +411,28 @@ impl Session {
                 s.insert("name".into(), json!(name));
                 s.insert("refused".into(), json!(refused));
             }
+            Outcome::Abstracted {
+                job,
+                abstractions_received,
+                programs_received,
+            } => {
+                s.insert("job".into(), json!(job));
+                s.insert("abstractions_received".into(), json!(abstractions_received));
+                s.insert("programs_received".into(), json!(programs_received));
+            }
             Outcome::NamesPending { detail, count } => {
                 s.insert("detail".into(), json!(detail));
                 s.insert("names_pending".into(), json!(count));
             }
+            Outcome::AbstractionsPending { detail, count } => {
+                s.insert("detail".into(), json!(detail));
+                s.insert("abstractions_pending".into(), json!(count));
+            }
             Outcome::NoBatch { detail }
             | Outcome::NothingToName { detail }
             | Outcome::NamingHeld { detail }
+            | Outcome::NothingToAbstract { detail }
+            | Outcome::AbstractionHeld { detail }
             | Outcome::Lockdown { detail }
             | Outcome::Failed { detail } => {
                 s.insert("detail".into(), json!(detail));
@@ -415,12 +501,36 @@ pub fn naming_brief(worker: &str) -> String {
     )
 }
 
+/// The brief an abstraction session gets as its whole system prompt (D44).
+pub fn abstraction_brief(worker: &str, model: &str) -> String {
+    format!(
+        "You propose library abstractions for a research server. You have two \
+         tools, dc_next_abstraction_job and dc_submit_abstractions, and \
+         nothing else. No one will answer questions, so do not ask any.\n\
+         \n\
+         1. Call dc_next_abstraction_job with worker \"{worker}\". Call it once.\n\
+         2. If its reply has no job, stop and reply NO_JOB.\n\
+         3. Otherwise, read the job's prompt. It shows the current library, \
+         anonymised programs from several tasks, and the rules. Propose \
+         shared abstractions and refactored programs that use them, or submit \
+         empty lists if no abstraction improves the corpus. You cannot run \
+         them; work them out yourself, and check them before you submit.\n\
+         4. Call dc_submit_abstractions with worker \"{worker}\", the job's \
+         number and token, your abstractions, your refactored programs, and \
+         model \"{model}\". Only your first submission that the server takes \
+         counts, so submit once. If it replies with an error, do what the \
+         error says.\n\
+         5. Reply with one line: ABSTRACTED and the job's number.\n"
+    )
+}
+
 /// The MCP configuration of a session of `kind`: the run's proposer server
 /// only, in the kind's mode, so it lists only the kind's two tools.
 pub fn mcp_config(dc_mcp: &Path, state_dir: &Path, run: &str, kind: Kind) -> Value {
     let mode = match kind {
         Kind::Batch => "--proposer",
         Kind::Naming => "--namer",
+        Kind::Abstraction => "--abstractor",
     };
     json!({"mcpServers": {SERVER: {
         "type": "stdio",
@@ -557,11 +667,12 @@ fn wait_detail(wait: &Value) -> String {
 }
 
 /// How a session ended, from its events; how many times it called the tool
-/// that hands out work (`dc_next_batch` or `dc_next_naming_job`) and the one
-/// that takes the answer (`dc_submit` or `dc_submit_naming`); and the batches
-/// or jobs it was given, in order. An answer the server took wins over
-/// anything else; then a reply with no work; otherwise the session failed,
-/// and the last tool error or its last words say how.
+/// that hands out work (`dc_next_batch`, `dc_next_naming_job` or
+/// `dc_next_abstraction_job`) and the one that takes the answer (`dc_submit`,
+/// `dc_submit_naming` or `dc_submit_abstractions`); and the batches or jobs
+/// it was given, in order. An answer the server took wins over anything else;
+/// then a reply with no work; otherwise the session failed, and the last tool
+/// error or its last words say how.
 pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
     let mut names: Vec<(String, String)> = Vec::new();
     let mut calls = (0, 0);
@@ -575,9 +686,11 @@ pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
             match b["type"].as_str() {
                 Some("tool_use") => {
                     let name = b["name"].as_str().unwrap_or("?").to_owned();
-                    if name == NEXT_BATCH || name == NEXT_NAMING_JOB {
+                    if name == NEXT_BATCH || name == NEXT_NAMING_JOB || name == NEXT_ABSTRACTION_JOB
+                    {
                         calls.0 += 1;
-                    } else if name == SUBMIT || name == SUBMIT_NAMING {
+                    } else if name == SUBMIT || name == SUBMIT_NAMING || name == SUBMIT_ABSTRACTIONS
+                    {
                         calls.1 += 1;
                     }
                     names.push((b["id"].as_str().unwrap_or("").to_owned(), name));
@@ -595,7 +708,8 @@ pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
                     }
                     let reply: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                     let wait = &reply["wait"];
-                    let pending = wait["names_pending"].as_u64().unwrap_or(0);
+                    let pending_names = wait["names_pending"].as_u64().unwrap_or(0);
+                    let pending_abstractions = wait["abstractions_pending"].as_u64().unwrap_or(0);
                     if name == SUBMIT {
                         if let (Some(batch), Some(received)) =
                             (reply["batch"].as_u64(), reply["received"].as_u64())
@@ -618,6 +732,18 @@ pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
                                 refused,
                             });
                         }
+                    } else if name == SUBMIT_ABSTRACTIONS {
+                        if let (Some(job), Some(abstractions_received), Some(programs_received)) = (
+                            reply["job"].as_u64(),
+                            reply["abstractions_received"].as_u64(),
+                            reply["programs_received"].as_u64(),
+                        ) {
+                            submitted = Some(Outcome::Abstracted {
+                                job,
+                                abstractions_received,
+                                programs_received,
+                            });
+                        }
                     } else if name == NEXT_BATCH {
                         if let Some(b) = reply["batch"]["batch"].as_u64() {
                             leased.push(b);
@@ -631,10 +757,15 @@ pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
                                 error = Some(format!("{name} again while it held work: {detail}"));
                                 continue;
                             }
-                            no_batch = Some(if pending > 0 {
+                            no_batch = Some(if pending_abstractions > 0 {
+                                Outcome::AbstractionsPending {
+                                    detail,
+                                    count: pending_abstractions,
+                                }
+                            } else if pending_names > 0 {
                                 Outcome::NamesPending {
                                     detail,
-                                    count: pending,
+                                    count: pending_names,
                                 }
                             } else {
                                 Outcome::NoBatch { detail }
@@ -650,10 +781,31 @@ pub fn classify(events: &[Value]) -> (Outcome, (u64, u64), Vec<u64>) {
                                 error = Some(format!("{name} again while it held work: {detail}"));
                                 continue;
                             }
-                            no_batch = Some(if pending > 0 {
+                            no_batch = Some(if pending_abstractions > 0 {
+                                Outcome::AbstractionsPending {
+                                    detail,
+                                    count: pending_abstractions,
+                                }
+                            } else if pending_names > 0 {
                                 Outcome::NamingHeld { detail }
                             } else {
                                 Outcome::NothingToName { detail }
+                            });
+                        }
+                    } else if name == NEXT_ABSTRACTION_JOB {
+                        if let Some(j) = reply["job"]["job"].as_u64() {
+                            leased.push(j);
+                        } else if reply.get("job").is_some_and(Value::is_null) {
+                            let detail = wait_detail(wait);
+                            // As for a batch: the session's own failure.
+                            if !leased.is_empty() {
+                                error = Some(format!("{name} again while it held work: {detail}"));
+                                continue;
+                            }
+                            no_batch = Some(if pending_abstractions > 0 {
+                                Outcome::AbstractionHeld { detail }
+                            } else {
+                                Outcome::NothingToAbstract { detail }
                             });
                         }
                     }
@@ -764,26 +916,38 @@ enum Ending {
     Interrupted,
 }
 
+/// Which phase a launch is currently in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    /// Batch sessions run up to `parallel` at once.
+    #[default]
+    Batch,
+    /// Naming sessions run, at most `remaining` at once, until `remaining`
+    /// functions are named or one finds nothing to name.
+    Naming {
+        remaining: u64,
+        /// Whether a naming session found every function still to name held
+        /// by a job while another naming session ran.
+        held: bool,
+    },
+    /// Abstraction sessions run one at a time (rounds are serial, D44),
+    /// until `remaining` rounds are submitted or one finds nothing to
+    /// abstract.
+    Abstraction { remaining: u64 },
+}
+
 /// Which kind of session starts next, shared by a launch's threads.
 #[derive(Debug, Default)]
 struct Plan {
-    /// Whether naming sessions start: set at the start if the run has names
-    /// pending, or when a batch session hears that names are pending; cleared when this launch has named as many
-    /// functions as were pending or a naming session finds nothing to name.
-    naming: bool,
-    /// Goes up each time `naming` changes. An outcome from a session started
+    mode: Mode,
+    /// Goes up each time `mode` changes. An outcome from a session started
     /// in an earlier phase does not change the plan: what it heard may be
     /// out of date.
     phase: u64,
-    /// In a naming phase, how many functions this launch still expects to
-    /// name. At most this many naming sessions run at once.
-    to_name: u64,
     /// How many naming sessions are running.
     naming_running: u64,
-    /// In a naming phase, whether a naming session found every function
-    /// still to name held by a job while another naming session ran. No
-    /// naming session starts until those have ended.
-    held: bool,
+    /// How many abstraction sessions are running.
+    abstraction_running: u64,
 }
 
 /// What a launch thread does next.
@@ -791,56 +955,95 @@ struct Plan {
 enum Next {
     /// Start a session of this kind, in this phase.
     Start(Kind, u64),
-    /// Wait for a running naming session to end.
+    /// Wait for a running naming or abstraction session to end.
     Wait,
 }
 
 impl Plan {
     fn next(&self) -> Next {
-        if !self.naming {
-            return Next::Start(Kind::Batch, self.phase);
+        match self.mode {
+            Mode::Batch => Next::Start(Kind::Batch, self.phase),
+            Mode::Naming { remaining, held } => {
+                if self.naming_running > 0 && (held || self.naming_running >= remaining) {
+                    return Next::Wait;
+                }
+                Next::Start(Kind::Naming, self.phase)
+            }
+            Mode::Abstraction { .. } => {
+                // Rounds run one after another (D44), so at most one
+                // abstraction session runs at once.
+                if self.abstraction_running > 0 {
+                    return Next::Wait;
+                }
+                Next::Start(Kind::Abstraction, self.phase)
+            }
         }
-        if self.naming_running > 0 && (self.held || self.naming_running >= self.to_name) {
-            return Next::Wait;
-        }
-        Next::Start(Kind::Naming, self.phase)
     }
 
-    fn switch(&mut self, naming: bool, to_name: u64) {
-        self.naming = naming;
-        self.to_name = to_name;
-        self.held = false;
+    fn switch(&mut self, mode: Mode) {
+        self.mode = mode;
         self.phase += 1;
     }
 
     /// Records that a session of `kind`, started in `phase`, ended with
     /// `outcome`. Returns whether the launch stops.
     fn finished(&mut self, kind: Kind, phase: u64, outcome: &Outcome) -> bool {
-        if kind == Kind::Naming {
-            self.naming_running = self.naming_running.saturating_sub(1);
+        match kind {
+            Kind::Batch => {}
+            Kind::Naming => {
+                self.naming_running = self.naming_running.saturating_sub(1);
+            }
+            Kind::Abstraction => {
+                self.abstraction_running = self.abstraction_running.saturating_sub(1);
+            }
         }
         if matches!(outcome, Outcome::NoBatch { .. } | Outcome::Lockdown { .. }) {
             return true;
         }
-        // In a phase, every session is of one kind: batch sessions report
-        // only names pending, naming sessions only the rest.
         if phase != self.phase {
             return false;
         }
         match outcome {
-            Outcome::NamesPending { count, .. } => self.switch(true, *count),
+            Outcome::AbstractionsPending { count, .. } => {
+                self.switch(Mode::Abstraction { remaining: *count });
+            }
+            Outcome::NamesPending { count, .. } => {
+                self.switch(Mode::Naming {
+                    remaining: *count,
+                    held: false,
+                });
+            }
             Outcome::Named { .. } => {
-                self.to_name = self.to_name.saturating_sub(1);
-                if self.to_name == 0 {
-                    self.switch(false, 0);
+                if let Mode::Naming { remaining, .. } = &mut self.mode {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        self.switch(Mode::Batch);
+                    }
                 }
             }
-            Outcome::NothingToName { .. } => self.switch(false, 0),
+            Outcome::Abstracted { .. } => {
+                if let Mode::Abstraction { remaining } = &mut self.mode {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        self.switch(Mode::Batch);
+                    }
+                }
+            }
+            Outcome::NothingToName { .. } | Outcome::NothingToAbstract { .. } => {
+                self.switch(Mode::Batch);
+            }
             Outcome::NamingHeld { .. } => {
                 if self.naming_running == 0 {
                     return true;
                 }
-                self.held = true;
+                if let Mode::Naming { held, .. } = &mut self.mode {
+                    *held = true;
+                }
+            }
+            Outcome::AbstractionHeld { .. } => {
+                if self.abstraction_running == 0 {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -867,11 +1070,13 @@ pub struct Launcher {
     /// How many of the run's library functions waited to be named when the
     /// launcher was set up.
     names_pending: u64,
+    /// How many abstraction rounds were pending when the launcher was set up.
+    abstractions_pending: u64,
 }
 
 impl Launcher {
-    /// Checks `config`, makes the log directory, reads how many of the run's
-    /// functions wait to be named, and gives the launch a random id.
+    /// Checks `config`, makes the log directory, reads how many abstraction
+    /// rounds and library functions wait, and gives the launch a random id.
     pub fn new(config: Config) -> Result<Self, LaunchError> {
         if config.sessions == 0 || config.parallel == 0 {
             return Err(LaunchError(
@@ -892,8 +1097,8 @@ impl Launcher {
         let forbidden = vec![state_dir.clone(), log_dir];
         let run = RunId::new(&config.run)
             .map_err(|e| LaunchError(format!("bad run id {:?}: {e}", config.run)))?;
-        let names_pending = Store::open(&state_dir)
-            .and_then(|store| store.read(&run, dc_mcp::state::RunState::names_pending))
+        let (abstractions_pending, names_pending) = Store::open(&state_dir)
+            .and_then(|store| store.read(&run, |s| (s.abstractions_pending(), s.names_pending())))
             .map_err(|e| LaunchError(format!("cannot read run {}: {e}", config.run)))?;
         let mut bytes = [0u8; 4];
         getrandom::fill(&mut bytes)
@@ -909,6 +1114,7 @@ impl Launcher {
             launch,
             interrupted: Arc::new(AtomicBool::new(false)),
             names_pending,
+            abstractions_pending,
         })
     }
 
@@ -930,15 +1136,23 @@ impl Launcher {
     /// Starts the sessions, at most `parallel` at once, and returns their
     /// records in the order they started. Each starts as the kind the module
     /// docs say. No session starts after one finds no batch, fails the
-    /// lockdown, or finds every function to name held while no other naming
-    /// session of this launch runs; nor after an interrupt, or after a
-    /// session's thread panics.
+    /// lockdown, finds the current abstraction round held while no
+    /// abstraction session of this launch runs, or finds every function to
+    /// name held while no other naming session of this launch runs; nor after
+    /// an interrupt, or after a session's thread panics.
     pub fn launch(&self) -> Vec<Session> {
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let mut start = Plan::default();
-        if self.names_pending > 0 {
-            start.switch(true, self.names_pending);
+        if self.abstractions_pending > 0 {
+            start.switch(Mode::Abstraction {
+                remaining: self.abstractions_pending,
+            });
+        } else if self.names_pending > 0 {
+            start.switch(Mode::Naming {
+                remaining: self.names_pending,
+                held: false,
+            });
         }
         let plan = Mutex::new(start);
         let changed = Condvar::new();
@@ -967,13 +1181,16 @@ impl Launcher {
                         if n >= self.config.sessions {
                             return;
                         }
-                        if kind == Kind::Naming {
-                            p.naming_running += 1;
+                        match kind {
+                            Kind::Batch => {}
+                            Kind::Naming => p.naming_running += 1,
+                            Kind::Abstraction => p.abstraction_running += 1,
                         }
                         (n, kind, phase)
                     };
                     // A panic must not leave the plan counting a running
-                    // naming session, or the other threads would wait on it.
+                    // naming or abstraction session, or the other threads
+                    // would wait on it.
                     let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.session(n, kind)
                     }))
@@ -1020,6 +1237,7 @@ impl Launcher {
             "state_dir": self.state_dir,
             "interrupted": self.is_interrupted(),
             "names_pending_at_start": self.names_pending,
+            "abstractions_pending_at_start": self.abstractions_pending,
             "sessions": sessions.iter().map(Session::to_json).collect::<Vec<_>>(),
         })
     }
@@ -1226,10 +1444,11 @@ impl Launcher {
             _ if !left.is_empty() => Outcome::Lockdown {
                 detail: format!("the session left {left:?} in its directory"),
             },
-            // Programs or a name the server took count, whatever came after.
+            // Programs, a name or abstractions the server took count,
+            // whatever came after.
             _ if matches!(
                 classified,
-                Outcome::Submitted { .. } | Outcome::Named { .. }
+                Outcome::Submitted { .. } | Outcome::Named { .. } | Outcome::Abstracted { .. }
             ) =>
             {
                 classified
