@@ -162,7 +162,7 @@ pub(crate) fn surface(verifier: &Verifier, text: &str) -> Option<String> {
 }
 
 /// The library section: each definition's name, type and body.
-fn library(state: &RunState, verifier: &Verifier) -> String {
+pub(crate) fn library(state: &RunState, verifier: &Verifier) -> String {
     if state.library().is_empty() {
         return String::new();
     }
@@ -231,7 +231,7 @@ fn task(family: &dyn TaskFamily, omit_gate_limits: bool) -> String {
 }
 
 /// A step of the SplitMix64 generator: a well-mixed 64-bit value from `x`.
-fn mix(mut x: u64) -> u64 {
+pub(crate) fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -655,6 +655,7 @@ mod tests {
                 prior_pool: std::collections::BTreeMap::new(),
                 prefer_efficient_it0_slots: 0,
                 skip_gate: false,
+                llm_abstractions: None,
             },
             tasks.iter().map(|t| (*t).to_owned()).collect(),
         )

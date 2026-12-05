@@ -72,13 +72,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use dc_core::Arena;
-use dc_driver::objective::{Growth, Refusal};
+use dc_driver::objective::{class_cost, Growth, Refusal, GATE_FAST_COST};
 use dc_surface::prelude::{Prelude, PreludeMode};
 use dc_tasks::families::development;
 use dc_tasks::growth::{median_steps, ClassSelect, ClassVerdict, GrowthClass};
 use dc_tasks::harness::{
-    check_examples, run_sweep_until, FuelPlan, HarnessConfig, RunFailure, SizeRun,
-    DEFAULT_EXAMPLE_FUEL,
+    check_examples, check_gate_until, run_sweep_until, FuelPlan, HarnessConfig, RunFailure,
+    SizeRun, DEFAULT_EXAMPLE_FUEL,
 };
 
 use crate::state::{
@@ -286,9 +286,36 @@ fn measure_unguarded(
             let best = class(fit.best().class);
             match fit.verdict {
                 ClassVerdict::Class(c) => CostVerdict::Class(class(c)),
-                ClassVerdict::TooNoisy => CostVerdict::TooNoisy { best },
                 ClassVerdict::NoiseUnknown => CostVerdict::NoiseUnknown { best },
-                ClassVerdict::NoFit => CostVerdict::NoFit { best },
+                ClassVerdict::TooNoisy | ClassVerdict::NoFit => {
+                    // Decision D46: on gated families, a fixed-capacity fast
+                    // program can hit D41's three-term limit in estimator C,
+                    // which flattens its curve toward a sub-quadratic best fit.
+                    // Skip the gate when best is already quadratic or worse so
+                    // noisy slow programs do not burn gate fuel; check stop()
+                    // before every gate input via check_gate_until.
+                    if class_cost(fit.best().class) <= GATE_FAST_COST {
+                        match check_gate_until(&*family, v.arena(), &passed, &config, stop) {
+                            Ok(None) => {
+                                return ProgramCost::NotMeasured {
+                                    reason: stopped.to_owned(),
+                                };
+                            }
+                            Ok(Some(Some(_))) => CostVerdict::GateFast { best },
+                            Ok(Some(None)) | Err(_) => {
+                                if matches!(fit.verdict, ClassVerdict::TooNoisy) {
+                                    CostVerdict::TooNoisy { best }
+                                } else {
+                                    CostVerdict::NoFit { best }
+                                }
+                            }
+                        }
+                    } else if matches!(fit.verdict, ClassVerdict::TooNoisy) {
+                        CostVerdict::TooNoisy { best }
+                    } else {
+                        CostVerdict::NoFit { best }
+                    }
+                }
             }
         }
     };
@@ -300,6 +327,8 @@ fn measure_unguarded(
 /// is a member of a run made before costs were measured.
 ///
 /// * A measured member whose verdict names a class is fitted.
+/// * A measured member whose verdict is `gate_fast` passed the task's gate
+///   after estimator C refused its sweep (decision D46).
 /// * A measured member whose verdict is `not_fitted` and that has a size
 ///   that timed out is timed out. Estimator C fits the whole sweep
 ///   ([`ClassSelect::default`]), so every timeout is inside its window, and
@@ -315,6 +344,7 @@ pub fn growth(cost: Option<&ProgramCost>) -> Growth {
         Some(ProgramCost::Incorrect { .. }) => Growth::Incorrect,
         Some(ProgramCost::Measured { sizes, verdict }) => match verdict {
             CostVerdict::Class(c) => Growth::Fitted(growth_class(*c)),
+            CostVerdict::GateFast { .. } => Growth::GateFast,
             CostVerdict::TooNoisy { .. } => Growth::Refused(Refusal::TooNoisy),
             CostVerdict::NoFit { .. } => Growth::Refused(Refusal::NoFit),
             CostVerdict::NoiseUnknown { .. } => Growth::Refused(Refusal::NoiseUnknown),

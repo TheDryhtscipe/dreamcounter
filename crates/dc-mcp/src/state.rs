@@ -200,6 +200,81 @@ pub struct RunConfig {
     /// setting has it off.
     #[serde(default)]
     pub skip_gate: bool,
+    /// Optional settings for pull-based LLM abstraction jobs after each
+    /// finished iteration (decision D44, bead dreamcounter-3f9a1e). Absent
+    /// (off) when not set or in runs created before this setting. Needs
+    /// `library_learning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_abstractions: Option<LlmAbstractionSettings>,
+}
+
+impl RunConfig {
+    /// Whether `dc_finish_iteration` runs Stitch for this run. True when
+    /// `library_learning` is on and `llm_abstractions` is either off or has
+    /// `run_stitch` enabled.
+    pub fn runs_stitch(&self) -> bool {
+        self.library_learning && self.llm_abstractions.as_ref().is_none_or(|a| a.run_stitch)
+    }
+}
+
+/// The most LLM abstraction rounds a run may run after one iteration.
+pub const MAX_ABSTRACTION_ROUNDS: u32 = 8;
+/// The most abstractions one LLM abstraction submission may propose.
+pub const MAX_PROPOSED_ABSTRACTIONS: u32 = 8;
+/// Default number of abstraction rounds after each finished iteration.
+pub const DEFAULT_ABSTRACTION_ROUNDS: u32 = 1;
+/// Default maximum proposed abstractions per submission.
+pub const DEFAULT_MAX_PROPOSED_ABSTRACTIONS: u32 = 3;
+/// Default minimum distinct refactored tasks per surviving abstraction.
+pub const DEFAULT_MIN_ABSTRACTION_TASKS: u32 = 2;
+
+fn default_abstraction_rounds() -> u32 {
+    DEFAULT_ABSTRACTION_ROUNDS
+}
+
+fn default_max_proposed_abstractions() -> u32 {
+    DEFAULT_MAX_PROPOSED_ABSTRACTIONS
+}
+
+fn default_min_abstraction_tasks() -> u32 {
+    DEFAULT_MIN_ABSTRACTION_TASKS
+}
+
+/// Settings for pull-based LLM abstraction jobs (decision D44, bead
+/// dreamcounter-3f9a1e).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LlmAbstractionSettings {
+    /// How many abstraction jobs run after each finished iteration (when at
+    /// least `min_tasks` tasks have a correct baseline frontier member). At
+    /// least 1 and at most [`MAX_ABSTRACTION_ROUNDS`]. Default 1.
+    #[serde(default = "default_abstraction_rounds")]
+    pub rounds: u32,
+    /// The most abstractions one submission may propose. At least 1 and at
+    /// most [`MAX_PROPOSED_ABSTRACTIONS`]. Default 3.
+    #[serde(default = "default_max_proposed_abstractions")]
+    pub max_proposals: u32,
+    /// Minimum distinct refactored tasks that must reach each surviving
+    /// abstraction (`dc_driver::refactor::RefactorConfig::min_tasks`). At
+    /// least 1 and at most the run's task count. Default 2.
+    #[serde(default = "default_min_abstraction_tasks")]
+    pub min_tasks: u32,
+    /// Whether `dc_finish_iteration` also runs Stitch before starting LLM
+    /// abstraction rounds. Default false (LLM-proposed abstractions replace
+    /// Stitch; set true to combine both).
+    #[serde(default)]
+    pub run_stitch: bool,
+}
+
+impl Default for LlmAbstractionSettings {
+    fn default() -> LlmAbstractionSettings {
+        LlmAbstractionSettings {
+            rounds: DEFAULT_ABSTRACTION_ROUNDS,
+            max_proposals: DEFAULT_MAX_PROPOSED_ABSTRACTIONS,
+            min_tasks: DEFAULT_MIN_ABSTRACTION_TASKS,
+            run_stitch: false,
+        }
+    }
 }
 
 /// Checks the form of seed entries that take the places from `base` on in a
@@ -413,6 +488,13 @@ pub enum FailureKind {
 pub enum CostVerdict {
     /// C names this class.
     Class(CostClass),
+    /// Estimator C refused the sweep (`too_noisy` or `no_fit`), and the
+    /// program passed the task's complexity gate (`check_gate`, decision D46).
+    /// `best` has the smallest misfit under estimator C.
+    GateFast {
+        /// The class with the smallest misfit under estimator C.
+        best: CostClass,
+    },
     /// The medians are too noisy to name a class. `best` has the smallest
     /// misfit.
     TooNoisy {
@@ -476,6 +558,8 @@ pub enum LogKind {
     /// A report by the store that it set aside bytes of the journal that were
     /// not a record (see `crate::store`).
     Recovery,
+    /// The result of validating an LLM abstraction submission (decision D44).
+    Abstraction,
 }
 
 /// One entry in the run's log.
@@ -742,6 +826,138 @@ pub struct NamingJob {
     pub deadline_ms: u64,
 }
 
+/// One candidate abstraction proposed in an LLM abstraction submission
+/// (decision D44).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedAbstraction {
+    /// The surface name by which refactored programs (and later proposed
+    /// abstractions in the same submission) call this abstraction.
+    pub name: String,
+    /// Full dc surface source defining `name` as a single top-level `let`.
+    pub code: String,
+}
+
+/// One candidate refactored program in an LLM abstraction submission
+/// (decision D44).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedRefactoring {
+    /// The anonymous task label from the abstraction prompt (e.g. `task_0`).
+    pub task: String,
+    /// Full dc surface program defining `solve`, calling one or more proposed
+    /// abstractions by name.
+    pub code: String,
+}
+
+/// An LLM abstraction job is handed to an abstractor (decision D44).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbstractionIssued {
+    /// The job's number. Jobs are numbered 0, 1, ... over the whole run.
+    pub job: u64,
+    /// The run's iteration when issued.
+    pub iteration: u64,
+    /// The abstraction round within this iteration (0, 1, ...).
+    pub round: u32,
+    /// The worker id the abstractor gave.
+    pub worker: String,
+    /// The secret the abstractor must pass back to `dc_submit_abstractions`.
+    pub token: String,
+    /// When the job was issued, in milliseconds since the Unix epoch.
+    pub issued_ms: u64,
+    /// When its lease ends. After that, another worker may get a job for this
+    /// round.
+    pub deadline_ms: u64,
+    /// Real task names mapped to `task_0`, `task_1`, ... in the prompt.
+    pub tasks: Vec<String>,
+    /// The prompt handed to the abstractor.
+    pub prompt: String,
+}
+
+/// What an abstractor submitted for an abstraction job, as it was sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbstractionSubmitted {
+    /// The abstraction job.
+    pub job: u64,
+    /// The worker id given with the submission.
+    pub worker: String,
+    /// The token given with the submission.
+    pub token: String,
+    /// The run's iteration when the submission arrived.
+    pub iteration: u64,
+    /// When it arrived, in milliseconds since the Unix epoch.
+    pub received_ms: u64,
+    /// The model the abstractor named, if any.
+    pub model: Option<String>,
+    /// Candidate abstractions, in definition order.
+    pub abstractions: Vec<SubmittedAbstraction>,
+    /// Candidate refactored programs.
+    pub programs: Vec<SubmittedRefactoring>,
+    /// How the submission stands to its job and round.
+    pub standing: Standing,
+}
+
+/// The result of checking an abstraction submission, committed atomically
+/// with any accepted library entries and refactored frontiers (decision D44).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbstractionChecked {
+    /// The abstraction job.
+    pub job: u64,
+    /// How many library entries the submission was checked against. Must
+    /// match the library's length when applied.
+    pub library_len: u64,
+    /// Whether the bundle was accepted.
+    pub accepted: bool,
+    /// New library entries appended on acceptance (empty when rejected).
+    /// Each entry must have `name: None` and `doc: None`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_library: Vec<LibraryEntry>,
+    /// Updated frontiers for tasks refactored by the accepted bundle (empty
+    /// when rejected). Replaces both live frontiers and the kept frontiers of
+    /// the just-finished iteration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub updated_frontiers: BTreeMap<String, Vec<FrontierMember>>,
+}
+
+/// What the state keeps of an abstraction job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbstractionJob {
+    /// The iteration it is for.
+    pub iteration: u64,
+    /// The round within that iteration.
+    pub round: u32,
+    /// The worker id the abstractor gave.
+    pub worker: String,
+    /// The job's secret.
+    pub token: String,
+    /// When its lease ends.
+    pub deadline_ms: u64,
+    /// Real task names mapped to `task_0`, `task_1`, ... in the prompt.
+    pub tasks: Vec<String>,
+    /// Whether an evaluated submission came in for this specific job.
+    pub submitted: bool,
+    /// How many foreign submissions for this job are kept.
+    pub foreign_kept: u32,
+    /// How many late or repeat submissions for this job are kept.
+    pub unchecked_kept: u32,
+}
+
+/// An abstraction submission waiting for `check_pending` validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAbstraction {
+    /// The abstraction job.
+    pub job: u64,
+    /// The round within the current iteration.
+    pub round: u32,
+    /// The submitted abstractions.
+    pub abstractions: Vec<SubmittedAbstraction>,
+    /// The submitted refactored programs.
+    pub programs: Vec<SubmittedRefactoring>,
+}
+
 /// One change to a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -789,6 +1005,13 @@ pub enum Event {
     NamingIssued(NamingIssued),
     /// A naming job ends: the entry gets its name and doc, or keeps `fn_i`.
     NamingDone(NamingDone),
+    /// An LLM abstraction job is handed to an abstractor (D44).
+    AbstractionIssued(AbstractionIssued),
+    /// An abstractor submits proposed abstractions and refactored programs.
+    AbstractionSubmitted(AbstractionSubmitted),
+    /// The server finished validating an abstraction submission and
+    /// atomically committed any accepted library entries and frontiers.
+    AbstractionChecked(AbstractionChecked),
     /// The current iteration ends and the next one starts.
     IterationFinished {
         /// The iteration that ends.
@@ -938,6 +1161,9 @@ pub enum Rejected {
     },
     /// A naming event does not fit the run, in words (decision D23).
     Naming(String),
+    /// An LLM abstraction setting or event does not fit the run, in words
+    /// (decision D44).
+    Abstraction(String),
     /// A `LibraryExtended` event has no entries.
     NoEntries,
     /// A `LibraryExtended` event came in a run that does not learn a
@@ -1055,6 +1281,7 @@ impl fmt::Display for Rejected {
             Rejected::PriorPool(why) => f.write_str(why),
             Rejected::EfficiencySlots(why) => f.write_str(why),
             Rejected::Naming(why) => f.write_str(why),
+            Rejected::Abstraction(why) => f.write_str(why),
             Rejected::IterationOverflow => write!(f, "the iteration number would overflow"),
             Rejected::WrongBatchNumber { next, given } => write!(
                 f,
@@ -1310,6 +1537,23 @@ pub struct RunState {
     /// number. It is derived, like the indexes, and empties when the
     /// iteration ends.
     issued_now: BTreeMap<String, Vec<u64>>,
+    /// Every LLM abstraction job issued over the whole run (decision D44).
+    abstraction_jobs: Vec<AbstractionJob>,
+    /// Abstraction job numbers issued in the current iteration (cleared when
+    /// the iteration ends, so live-lease checks never scan earlier
+    /// iterations).
+    abstraction_jobs_now: Vec<u64>,
+    /// How many abstraction rounds still wait to finish in the current
+    /// iteration (including any round whose submission awaits check).
+    abstractions_remaining: u64,
+    /// How many abstraction rounds have finished in the current iteration
+    /// (also the index of the current round while `abstractions_remaining > 0`).
+    abstraction_rounds_done: u32,
+    /// Whether the current abstraction round has already received an
+    /// evaluated submission.
+    abstraction_round_submitted: bool,
+    /// The abstraction submission currently awaiting `check_pending`, if any.
+    abstraction_awaiting: Option<PendingAbstraction>,
 }
 
 /// Changes the counts of `task` in `iteration` by `change`. The task's name
@@ -1372,6 +1616,40 @@ impl RunState {
         }
         if !config.seed_entries.is_empty() && !config.library_learning {
             return Err(Rejected::SettingWithoutLearning("seed_entries"));
+        }
+        if let Some(a) = config.llm_abstractions {
+            if !config.library_learning {
+                return Err(Rejected::SettingWithoutLearning("llm_abstractions"));
+            }
+            if a.rounds == 0 {
+                return Err(Rejected::ZeroSetting("llm_abstractions.rounds"));
+            }
+            if a.rounds > MAX_ABSTRACTION_ROUNDS {
+                return Err(Rejected::Abstraction(format!(
+                    "llm_abstractions.rounds is {}; it must be at most {MAX_ABSTRACTION_ROUNDS}",
+                    a.rounds
+                )));
+            }
+            if a.max_proposals == 0 {
+                return Err(Rejected::ZeroSetting("llm_abstractions.max_proposals"));
+            }
+            if a.max_proposals > MAX_PROPOSED_ABSTRACTIONS {
+                return Err(Rejected::Abstraction(format!(
+                    "llm_abstractions.max_proposals is {}; it must be at most \
+                     {MAX_PROPOSED_ABSTRACTIONS}",
+                    a.max_proposals
+                )));
+            }
+            if a.min_tasks == 0 {
+                return Err(Rejected::ZeroSetting("llm_abstractions.min_tasks"));
+            }
+            if a.min_tasks as usize > tasks.len() {
+                return Err(Rejected::Abstraction(format!(
+                    "llm_abstractions.min_tasks is {}; the run has only {} task(s)",
+                    a.min_tasks,
+                    tasks.len()
+                )));
+            }
         }
         check_seed_forms(&config.seed_entries, 0, &[])?;
         let mut frontiers = BTreeMap::new();
@@ -1452,6 +1730,12 @@ impl RunState {
             uptake: ByIteration::default(),
             received: BTreeMap::new(),
             issued_now: BTreeMap::new(),
+            abstraction_jobs: Vec::new(),
+            abstraction_jobs_now: Vec::new(),
+            abstractions_remaining: 0,
+            abstraction_rounds_done: 0,
+            abstraction_round_submitted: false,
+            abstraction_awaiting: None,
         })
     }
 
@@ -1563,10 +1847,26 @@ impl RunState {
             }
             Event::NamingIssued(issued) => self.issue_naming(issued)?,
             Event::NamingDone(done) => self.finish_naming(done)?,
+            Event::AbstractionIssued(issued) => self.issue_abstraction(issued)?,
+            Event::AbstractionSubmitted(submitted) => self.submit_abstraction(submitted)?,
+            Event::AbstractionChecked(checked) => self.check_abstraction(checked)?,
             Event::IterationFinished { iteration, used } => {
                 self.check_iteration(*iteration)?;
                 if let Some(b) = self.awaiting.first() {
                     return Err(Rejected::ChecksPending(*b));
+                }
+                if let Some(pending) = &self.abstraction_awaiting {
+                    return Err(Rejected::Abstraction(format!(
+                        "the iteration cannot end: abstraction job {}'s submission waits to be \
+                         checked",
+                        pending.job
+                    )));
+                }
+                if self.abstractions_remaining > 0 {
+                    return Err(Rejected::Abstraction(format!(
+                        "the iteration cannot end: {} abstraction round(s) still pending",
+                        self.abstractions_remaining
+                    )));
                 }
                 let verified = self.verified.len() as u64;
                 let taken = usize::try_from(*used)
@@ -1588,6 +1888,15 @@ impl RunState {
                 self.live.clear();
                 self.received.clear();
                 self.issued_now.clear();
+                self.abstraction_jobs_now.clear();
+                self.abstraction_rounds_done = 0;
+                self.abstraction_round_submitted = false;
+                self.abstractions_remaining = match self.config.llm_abstractions {
+                    Some(a) if self.eligible_abstraction_tasks() >= a.min_tasks as usize => {
+                        u64::from(a.rounds)
+                    }
+                    _ => 0,
+                };
             }
         }
         Ok(())
@@ -2030,6 +2339,321 @@ impl RunState {
         (0..self.named.len() as u64).find(|&e| !self.named[e as usize] && !held.contains(&e))
     }
 
+    /// How many tasks currently have at least one non-`Incorrect` frontier
+    /// member (eligible baseline solutions for LLM abstraction refactoring).
+    pub fn eligible_abstraction_tasks(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                self.frontiers.get(*t).is_some_and(|members| {
+                    members
+                        .iter()
+                        .any(|m| !matches!(m.cost, Some(ProgramCost::Incorrect { .. })))
+                })
+            })
+            .count()
+    }
+
+    /// Applies an [`AbstractionIssued`] event, with every check first.
+    fn issue_abstraction(&mut self, issued: &AbstractionIssued) -> Result<(), Rejected> {
+        let bad = |why: String| Err(Rejected::Abstraction(why));
+        let Some(_settings) = self.config.llm_abstractions else {
+            return bad(
+                "the run does not use LLM abstraction jobs (llm_abstractions is off)".to_owned(),
+            );
+        };
+        self.check_iteration(issued.iteration)?;
+        if self.abstractions_remaining == 0 {
+            return bad("no abstraction round is pending in this iteration".to_owned());
+        }
+        if self.abstraction_awaiting.is_some() || self.abstraction_round_submitted {
+            return bad(
+                "an abstraction submission for the current round is already awaiting check"
+                    .to_owned(),
+            );
+        }
+        if issued.round != self.abstraction_rounds_done {
+            return bad(format!(
+                "the event issues abstraction round {}, but the current round is {}",
+                issued.round, self.abstraction_rounds_done
+            ));
+        }
+        let next = self.abstraction_jobs.len() as u64;
+        if issued.job != next {
+            return bad(format!(
+                "the event issues abstraction job {}, but the next job is {next}",
+                issued.job
+            ));
+        }
+        if issued.deadline_ms <= issued.issued_ms
+            || issued.token.is_empty()
+            || issued.worker.is_empty()
+        {
+            return bad(
+                "an abstraction job must have a worker, a token, and end after it starts"
+                    .to_owned(),
+            );
+        }
+        if issued.tasks.is_empty() {
+            return bad("an abstraction job must include at least one task".to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        for task in &issued.tasks {
+            self.check_task(task)?;
+            if !seen.insert(task.as_str()) {
+                return bad(format!(
+                    "abstraction job {} lists task {task:?} twice",
+                    issued.job
+                ));
+            }
+        }
+        if let Some((job, _)) = self
+            .live_abstraction(issued.issued_ms)
+            .find(|(_, j)| j.round == issued.round || j.worker == issued.worker)
+        {
+            return bad(format!(
+                "abstraction job {job} is still live for that round or worker"
+            ));
+        }
+        self.abstraction_jobs.push(AbstractionJob {
+            iteration: issued.iteration,
+            round: issued.round,
+            worker: issued.worker.clone(),
+            token: issued.token.clone(),
+            deadline_ms: issued.deadline_ms,
+            tasks: issued.tasks.clone(),
+            submitted: false,
+            foreign_kept: 0,
+            unchecked_kept: 0,
+        });
+        self.abstraction_jobs_now.push(issued.job);
+        Ok(())
+    }
+
+    /// The standing an abstraction submission for `job` from `worker` with
+    /// `token` has at `received_ms`, or `None` if `job` was not issued.
+    pub fn abstraction_standing(
+        &self,
+        job: u64,
+        worker: &str,
+        token: &str,
+        received_ms: u64,
+    ) -> Option<Standing> {
+        let j = self.abstraction_jobs.get(usize::try_from(job).ok()?)?;
+        Some(if j.worker != worker || !same_secret(&j.token, token) {
+            Standing::Foreign
+        } else if j.submitted {
+            Standing::Repeat
+        } else if j.iteration != self.iteration {
+            Standing::Late
+        } else if j.round < self.abstraction_rounds_done
+            || (j.round == self.abstraction_rounds_done && self.abstraction_round_submitted)
+        {
+            Standing::Repeat
+        } else if received_ms <= j.deadline_ms {
+            Standing::OnTime
+        } else {
+            Standing::Expired
+        })
+    }
+
+    /// Whether an abstraction submission of `standing` for `job` is kept
+    /// (mirroring [`RunState::keeps`]).
+    pub fn abstraction_keeps(&self, job: u64, standing: Standing) -> bool {
+        let Some(j) = self
+            .abstraction_jobs
+            .get(usize::try_from(job).ok().unwrap_or(usize::MAX))
+        else {
+            return false;
+        };
+        let cap = self.config.max_unchecked_per_batch;
+        match standing {
+            Standing::OnTime | Standing::Expired => true,
+            Standing::Foreign => j.foreign_kept < cap,
+            Standing::Late | Standing::Repeat => j.unchecked_kept < cap,
+        }
+    }
+
+    /// Applies an [`AbstractionSubmitted`] event, with every check first.
+    fn submit_abstraction(&mut self, s: &AbstractionSubmitted) -> Result<(), Rejected> {
+        let bad = |why: String| Err(Rejected::Abstraction(why));
+        self.check_iteration(s.iteration)?;
+        let standing = self
+            .abstraction_standing(s.job, &s.worker, &s.token, s.received_ms)
+            .ok_or_else(|| {
+                Rejected::Abstraction(format!("the run has no abstraction job {}", s.job))
+            })?;
+        if standing != s.standing {
+            return bad(format!(
+                "the submission's standing does not fit abstraction job {}",
+                s.job
+            ));
+        }
+        let idx = usize::try_from(s.job).map_err(|_| {
+            Rejected::Abstraction(format!("the run has no abstraction job {}", s.job))
+        })?;
+        let job = &mut self.abstraction_jobs[idx];
+        let round = job.round;
+        if standing != Standing::Foreign {
+            job.submitted = true;
+        }
+        match standing {
+            Standing::Foreign => job.foreign_kept = job.foreign_kept.saturating_add(1),
+            Standing::Late | Standing::Repeat => {
+                job.unchecked_kept = job.unchecked_kept.saturating_add(1);
+            }
+            Standing::OnTime | Standing::Expired => {
+                self.abstraction_round_submitted = true;
+                self.abstraction_awaiting = Some(PendingAbstraction {
+                    job: s.job,
+                    round,
+                    abstractions: s.abstractions.clone(),
+                    programs: s.programs.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies an [`AbstractionChecked`] event atomically, with every check first.
+    fn check_abstraction(&mut self, c: &AbstractionChecked) -> Result<(), Rejected> {
+        let bad = |why: String| Err(Rejected::Abstraction(why));
+        let Some(pending) = &self.abstraction_awaiting else {
+            return bad(format!(
+                "abstraction job {} has no submission waiting to be checked",
+                c.job
+            ));
+        };
+        if pending.job != c.job {
+            return bad(format!(
+                "abstraction job {} is not the job awaiting check ({})",
+                c.job, pending.job
+            ));
+        }
+        if self.abstractions_remaining == 0 {
+            return bad("no abstraction round is pending".to_owned());
+        }
+        let library_len = self.library.len() as u64;
+        if c.library_len != library_len {
+            return bad(format!(
+                "abstraction job {} was checked with {} library entries, but the library has \
+                 {library_len}",
+                c.job, c.library_len
+            ));
+        }
+        if !c.accepted {
+            if !c.new_library.is_empty() || !c.updated_frontiers.is_empty() {
+                return bad(
+                    "a rejected abstraction check must not extend the library or change frontiers"
+                        .to_owned(),
+                );
+            }
+        } else {
+            if !self.config.library_learning {
+                return Err(Rejected::NoLearning);
+            }
+            if c.new_library.is_empty() {
+                return bad(
+                    "an accepted abstraction check must add at least one library entry".to_owned(),
+                );
+            }
+            if c.updated_frontiers.is_empty() {
+                return bad(
+                    "an accepted abstraction check must update at least one frontier".to_owned(),
+                );
+            }
+            if c.new_library
+                .iter()
+                .any(|e| e.name.is_some() || e.doc.is_some())
+            {
+                return Err(Rejected::Naming(
+                    "a library extension's entries have no name or doc; they are named by naming \
+                     jobs"
+                        .to_owned(),
+                ));
+            }
+            for task in c.updated_frontiers.keys() {
+                self.check_task(task)?;
+            }
+        }
+        // All checks passed; apply atomically.
+        self.abstraction_awaiting = None;
+        self.abstractions_remaining -= 1;
+        self.abstraction_rounds_done = self.abstraction_rounds_done.saturating_add(1);
+        self.abstraction_round_submitted = false;
+        if c.accepted {
+            let added_iter = self.iteration.saturating_sub(1);
+            self.library.extend(c.new_library.iter().cloned());
+            self.named.resize(self.library.len(), false);
+            self.added.resize(self.library.len(), added_iter);
+            for (task, members) in &c.updated_frontiers {
+                self.frontiers.insert(task.clone(), members.clone());
+                if self.iteration > 0 {
+                    self.kept
+                        .entry(added_iter)
+                        .insert(task.clone(), members.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many LLM abstraction rounds still wait to finish in the current
+    /// iteration (including any round whose submission awaits check). 0 when
+    /// `llm_abstractions` is off.
+    pub fn abstractions_pending(&self) -> u64 {
+        self.abstractions_remaining
+    }
+
+    /// The current abstraction round index within this iteration.
+    pub fn current_abstraction_round(&self) -> u32 {
+        self.abstraction_rounds_done
+    }
+
+    /// Whether the current abstraction round already received a submission.
+    pub fn abstraction_round_submitted(&self) -> bool {
+        self.abstraction_round_submitted
+    }
+
+    /// How many abstraction jobs the run has issued.
+    pub fn abstraction_job_count(&self) -> u64 {
+        self.abstraction_jobs.len() as u64
+    }
+
+    /// Abstraction job `job`, if the run has issued it.
+    pub fn abstraction_job(&self, job: u64) -> Option<&AbstractionJob> {
+        self.abstraction_jobs.get(usize::try_from(job).ok()?)
+    }
+
+    /// The abstraction jobs of the current iteration whose lease is live at
+    /// `now_ms` and whose round has not yet received an evaluated submission.
+    pub fn live_abstraction(
+        &self,
+        now_ms: u64,
+    ) -> impl Iterator<Item = (u64, &AbstractionJob)> + '_ {
+        let current_round = self.abstraction_rounds_done;
+        let round_submitted = self.abstraction_round_submitted;
+        self.abstraction_jobs_now
+            .iter()
+            .filter_map(|&id| Some((id, self.abstraction_jobs.get(usize::try_from(id).ok()?)?)))
+            .filter(move |(_, j)| {
+                j.round == current_round
+                    && !round_submitted
+                    && !j.submitted
+                    && now_ms <= j.deadline_ms
+            })
+    }
+
+    /// The abstraction job whose submission currently waits to be checked, if any.
+    pub fn pending_abstraction_check(&self) -> Option<u64> {
+        self.abstraction_awaiting.as_ref().map(|p| p.job)
+    }
+
+    /// The abstraction submission currently waiting to be checked, if any.
+    pub fn pending_abstraction(&self) -> Option<&PendingAbstraction> {
+        self.abstraction_awaiting.as_ref()
+    }
+
     /// The library. Entry `i` is library definition `i`.
     pub fn library(&self) -> &[LibraryEntry] {
         &self.library
@@ -2183,10 +2807,13 @@ impl RunState {
     }
 
     /// Whether every task has received its programs for the current
-    /// iteration and every one of them has been checked.
+    /// iteration and every one of them has been checked, and no abstraction
+    /// round is pending.
     pub fn quota_in(&self) -> bool {
         let quota = u64::from(self.config.proposals_per_task);
         self.awaiting.is_empty()
+            && self.abstraction_awaiting.is_none()
+            && self.abstractions_remaining == 0
             && self
                 .tasks
                 .iter()
@@ -2240,6 +2867,7 @@ mod tests {
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
+            llm_abstractions: None,
         }
     }
 

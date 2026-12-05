@@ -118,6 +118,11 @@ pub struct Wait {
     /// hands out the work there is. Some may be held by naming jobs.
     #[serde(default)]
     pub names_pending: u64,
+    /// How many LLM abstraction rounds still wait to finish in the current
+    /// iteration (decision D44). While any does, no batch or naming job is
+    /// issued, and `dc_next_abstraction_job` hands out the work there is.
+    #[serde(default)]
+    pub abstractions_pending: u64,
 }
 
 /// What `dc_next_batch` returns: a batch, or why there is none now.
@@ -150,6 +155,7 @@ fn wait(state: &RunState, now_ms: u64) -> Wait {
                 .to_owned(),
             retry_after_seconds: QUOTA_IN_RETRY_SECONDS,
             names_pending: state.names_pending(),
+            abstractions_pending: state.abstractions_pending(),
         };
     }
     let first_free = state.leased(now_ms).map(|(_, b)| b.deadline_ms).min();
@@ -158,12 +164,14 @@ fn wait(state: &RunState, now_ms: u64) -> Wait {
             reason: "the programs still needed have come in and are being checked".to_owned(),
             retry_after_seconds: 1,
             names_pending: state.names_pending(),
+            abstractions_pending: state.abstractions_pending(),
         };
     };
     Wait {
         reason: "every program still needed is held by another batch".to_owned(),
         retry_after_seconds: (first_free - now_ms).div_ceil(1000).max(1),
         names_pending: state.names_pending(),
+        abstractions_pending: state.abstractions_pending(),
     }
 }
 
@@ -251,6 +259,32 @@ fn issue(
                 ),
                 retry_after_seconds: left,
                 names_pending: state.names_pending(),
+                abstractions_pending: state.abstractions_pending(),
+            }),
+        };
+        return Ok((Attempt::Done(reply), Vec::new()));
+    }
+    if state.abstractions_pending() > 0 {
+        // Every batch of an iteration sees the same library after LLM
+        // abstraction rounds finish (decision D44).
+        let retry = if state.pending_abstraction_check().is_some() {
+            1
+        } else {
+            state
+                .live_abstraction(now_ms)
+                .map(|(_, j)| j.deadline_ms)
+                .min()
+                .map_or(5, |d| (d - now_ms).div_ceil(1000).max(1))
+        };
+        let reply = NextBatch {
+            batch: None,
+            wait: Some(Wait {
+                reason: "new library abstractions are being proposed; no batch is issued until \
+                         abstraction rounds finish. An abstractor calls dc_next_abstraction_job"
+                    .to_owned(),
+                retry_after_seconds: retry,
+                names_pending: state.names_pending(),
+                abstractions_pending: state.abstractions_pending(),
             }),
         };
         return Ok((Attempt::Done(reply), Vec::new()));
@@ -271,6 +305,7 @@ fn issue(
                     .to_owned(),
                 retry_after_seconds: retry,
                 names_pending: state.names_pending(),
+                abstractions_pending: state.abstractions_pending(),
             }),
         };
         return Ok((Attempt::Done(reply), Vec::new()));
@@ -574,11 +609,14 @@ fn checks_with_gate(
 /// What [`check_pending`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
-    /// How many submissions it checked.
+    /// How many submissions (batch and abstraction) it checked.
     pub checked: usize,
     /// The batches whose submissions still waited at the end, each claimed
     /// by another checker, in order.
     pub claimed_elsewhere: Vec<u64>,
+    /// The abstraction job whose submission still waited at the end, claimed
+    /// by another checker, if any.
+    pub abstraction_claimed_elsewhere: Option<u64>,
 }
 
 /// Checks every submission of `run` that waits to be checked, oldest first,
@@ -603,9 +641,13 @@ pub fn check_pending(
     run: &RunId,
     verifiers: &VerifierCache,
 ) -> Result<Checks, Refused> {
-    check_pending_with(store, run, verifiers, &mut |verifier, p| {
+    let mut done = check_pending_with(store, run, verifiers, &mut |verifier, p| {
         checks_with_gate(verifier, &p.task, p.wanted, &p.programs, p.skip_gate)
-    })
+    })?;
+    let abs = crate::abstractor::check_pending_abstraction(store, run, verifiers)?;
+    done.checked += abs.checked;
+    done.abstraction_claimed_elsewhere = abs.claimed_elsewhere;
+    Ok(done)
 }
 
 /// [`check_pending`], with up to `workers` submissions checked at once,
@@ -641,9 +683,13 @@ pub fn check_pending_parallel(
     verifiers: &VerifierCache,
     workers: usize,
 ) -> Result<Checks, Refused> {
-    check_pending_parallel_with(store, run, verifiers, workers, &|verifier, p| {
+    let mut done = check_pending_parallel_with(store, run, verifiers, workers, &|verifier, p| {
         checks_with_gate(verifier, &p.task, p.wanted, &p.programs, p.skip_gate)
-    })
+    })?;
+    let abs = crate::abstractor::check_pending_abstraction(store, run, verifiers)?;
+    done.checked += abs.checked;
+    done.abstraction_claimed_elsewhere = abs.claimed_elsewhere;
+    Ok(done)
 }
 
 /// The most workers [`check_pending_parallel`] is asked for through
@@ -771,6 +817,7 @@ fn check_pending_parallel_with(
     Ok(Checks {
         checked: checked + last.checked,
         claimed_elsewhere: last.claimed_elsewhere,
+        abstraction_claimed_elsewhere: None,
     })
 }
 
@@ -870,6 +917,7 @@ fn check_pending_with(
     Ok(Checks {
         checked: done,
         claimed_elsewhere,
+        abstraction_claimed_elsewhere: None,
     })
 }
 
@@ -938,6 +986,7 @@ mod tests {
                     prior_pool: std::collections::BTreeMap::new(),
                     prefer_efficient_it0_slots: 0,
                     skip_gate: false,
+                    llm_abstractions: None,
                 },
                 vec![MERGE.into(), CANCEL.into()],
             )
@@ -1128,6 +1177,7 @@ mod tests {
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
+            llm_abstractions: None,
         };
         let tasks = vec![MERGE.to_owned(), CANCEL.to_owned()];
         let created = Event::Created {
@@ -1631,7 +1681,8 @@ mod tests {
                 second,
                 Checks {
                     checked: 1,
-                    claimed_elsewhere: vec![0]
+                    claimed_elsewhere: vec![0],
+                    abstraction_claimed_elsewhere: None,
                 }
             );
             first.join().unwrap()
@@ -1685,6 +1736,7 @@ mod tests {
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
+            llm_abstractions: None,
         }
     }
 
@@ -2078,7 +2130,8 @@ mod tests {
             done,
             Checks {
                 checked: 3,
-                claimed_elsewhere: vec![]
+                claimed_elsewhere: vec![],
+                abstraction_claimed_elsewhere: None,
             }
         );
         assert!(store.state(&run).unwrap().pending_checks().is_empty());
@@ -2136,7 +2189,8 @@ mod tests {
             done,
             Checks {
                 checked: 3,
-                claimed_elsewhere: vec![3]
+                claimed_elsewhere: vec![3],
+                abstraction_claimed_elsewhere: None,
             }
         );
         held.release();

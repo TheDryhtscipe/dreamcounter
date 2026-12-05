@@ -128,8 +128,9 @@ pub struct Finished {
 pub enum FinishError {
     /// The store failed.
     Store(StoreError),
-    /// Some task has not received all its programs for the iteration, or a
-    /// submission waits to be checked.
+    /// Some task has not received all its programs for the iteration, a
+    /// submission waits to be checked, or abstraction rounds are still
+    /// pending.
     QuotaNotIn {
         /// The iteration.
         iteration: u64,
@@ -137,6 +138,8 @@ pub enum FinishError {
         short: Vec<String>,
         /// How many submissions wait to be checked.
         pending_checks: usize,
+        /// How many LLM abstraction rounds are still pending.
+        abstractions_pending: u64,
     },
     /// The run's programs were compiled with another prelude.
     Prelude(PreludeChanged),
@@ -170,8 +173,10 @@ impl fmt::Display for FinishError {
                 iteration,
                 short,
                 pending_checks,
+                abstractions_pending,
             } => {
                 write!(f, "iteration {iteration} cannot end yet: ")?;
+                let mut wrote = false;
                 if !short.is_empty() {
                     write!(
                         f,
@@ -180,12 +185,23 @@ impl fmt::Display for FinishError {
                         short.len(),
                         short[0]
                     )?;
-                }
-                if !short.is_empty() && *pending_checks > 0 {
-                    write!(f, ", and ")?;
+                    wrote = true;
                 }
                 if *pending_checks > 0 {
+                    if wrote {
+                        write!(f, ", and ")?;
+                    }
                     write!(f, "{pending_checks} submissions wait to be checked")?;
+                    wrote = true;
+                }
+                if *abstractions_pending > 0 {
+                    if wrote {
+                        write!(f, ", and ")?;
+                    }
+                    write!(
+                        f,
+                        "{abstractions_pending} abstraction round(s) still pending"
+                    )?;
                 }
                 write!(f, ". Nothing was changed")
             }
@@ -227,11 +243,12 @@ impl From<StoreError> for FinishError {
 }
 
 /// The settings of the step for a run with the settings `config`. A run that
-/// does not learn a library gets a step with no compression (D24).
+/// does not run Stitch (LLM-only baseline D24, or LLM abstractions without
+/// `run_stitch`, D44) gets a step with no compression.
 fn driver_config(config: &RunConfig) -> DriverConfig {
     DriverConfig {
         frontier_size: config.frontier_size as usize,
-        compress: config.library_learning.then_some(CompressConfig {
+        compress: config.runs_stitch().then_some(CompressConfig {
             iterations: config.stitch.iterations as usize,
             max_arity: config.stitch.max_arity,
         }),
@@ -271,7 +288,9 @@ fn snapshot(state: &RunState) -> Result<Snapshot, FinishError> {
                 .filter(|t| state.task_counts(state.iteration(), t).received < quota)
                 .cloned()
                 .collect(),
-            pending_checks: state.pending_checks().len(),
+            pending_checks: state.pending_checks().len()
+                + usize::from(state.pending_abstraction_check().is_some()),
+            abstractions_pending: state.abstractions_pending(),
         });
     }
     Ok(Snapshot {
@@ -683,7 +702,9 @@ fn finish(
     for check in 0..=COMMIT_TRIES {
         // Written only to the journal the step read, and only if the run
         // is where the step read it. The frontiers and the library change
-        // only when an iteration ends, so they are as the step read them.
+        // when an iteration ends and when an abstraction round is checked
+        // (D44). An iteration cannot end while a round is pending, so they
+        // are as the step read them.
         let wrote = store.commit_to(run, journal, |state| -> Result<_, FinishError> {
             // Read under the run's lock, at each attempt: a step with no
             // programs for Stitch starts no worker, and a cancel may come
