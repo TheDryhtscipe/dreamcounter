@@ -543,6 +543,16 @@ impl Store {
         // verifier, and a run made by an earlier build must still load.
         crate::seed::check(&config.seed_entries, config.max_memory)
             .map_err(|why| StoreError::Rejected(Rejected::Seed(why)))?;
+        if !config.frozen_library.is_empty() {
+            crate::verify::Verifier::new(&config.frozen_library, config.max_memory).map_err(
+                |e| {
+                    StoreError::Rejected(Rejected::Frozen(format!(
+                        "entry {} of the frozen library: {}",
+                        e.index, e.reason
+                    )))
+                },
+            )?;
+        }
         let created = Event::Created { config, tasks };
         let state = RunState::replay([&created]).map_err(StoreError::Rejected)?;
         let dir_path = self.root.join(run.as_str());

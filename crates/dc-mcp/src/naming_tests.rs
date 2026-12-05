@@ -29,6 +29,8 @@ fn config(autodoc: bool) -> RunConfig {
         refuse_bucketing: false,
         lambda: dc_driver::Lambda::ZERO,
         seed_entries: Vec::new(),
+        frozen_library: Vec::new(),
+        frozen_library_from: None,
         prefer_efficient: false,
         prior_pool: std::collections::BTreeMap::new(),
         prefer_efficient_it0_slots: 0,

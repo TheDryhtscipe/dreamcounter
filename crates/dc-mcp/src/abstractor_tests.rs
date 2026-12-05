@@ -43,6 +43,8 @@ fn base_config(llm_abstractions: Option<LlmAbstractionSettings>) -> RunConfig {
         refuse_bucketing: false,
         lambda: Lambda::ZERO,
         seed_entries: Vec::new(),
+        frozen_library: Vec::new(),
+        frozen_library_from: None,
         prefer_efficient: false,
         prior_pool: BTreeMap::new(),
         prefer_efficient_it0_slots: 0,

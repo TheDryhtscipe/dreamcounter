@@ -126,6 +126,7 @@ fn run_status_reads_back_and_keeps_its_settings() {
         refuse_bucketing: true,
         lambda: 0.0,
         seed_entries: vec!["bucket_push_index".to_owned()],
+        frozen_library_from: None,
         prefer_efficient: true,
         prior_pool: BTreeMap::from([(
             "chains/count".to_owned(),
@@ -285,6 +286,7 @@ fn library_reads_back() {
             name: Some("first".to_owned()),
             doc: Some("The first of two.".to_owned()),
             iteration_added: 1,
+            frozen: false,
         }],
     };
     let read: LibraryReport =
