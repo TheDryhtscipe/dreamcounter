@@ -13,12 +13,15 @@
 //!
 //! * A member whose class estimator C named gets [`class_cost`]: the class's
 //!   position in [`GrowthClass::ALL`], from 0 for `1` to 7 for `2ⁿ`.
+//! * A member that estimator C refused (`too_noisy` or `no_fit`) and that
+//!   passed the task's complexity gate ([`Growth::GateFast`], decision D46)
+//!   gets [`GATE_FAST_COST`] (`4`, equal to `n log² n`).
 //! * A member that estimator C refused ([`Growth::Refused`]), or that was not
-//!   measured ([`Growth::NotMeasured`]), gets the largest fitted `C` in its
-//!   task plus 1, so it ranks after every fitted member of its task. If no
-//!   member of the task is fitted, it gets [`NO_FITTED_REFUSAL_COST`], one
-//!   past `2ⁿ`, so a task never looks cheaper because its cost could not be
-//!   measured.
+//!   measured ([`Growth::NotMeasured`]), gets the largest fitted or gate-fast
+//!   `C` in its task plus 1, so it ranks after every fitted and gate-fast
+//!   member of its task. If no member of the task is fitted or gate-fast, it
+//!   gets [`NO_FITTED_REFUSAL_COST`], one past `2ⁿ`, so a task never looks
+//!   cheaper because its cost could not be measured.
 //! * A member with a size that timed out inside estimator C's fit window
 //!   ([`Growth::TimedOut`]) gets [`TIMEOUT_COST`]. That is the smallest whole
 //!   number above every fitted value (at most 7) and every refusal value (at
@@ -41,6 +44,12 @@ use std::fmt;
 
 use dc_tasks::growth::GrowthClass;
 use serde::{Deserialize, Serialize};
+
+/// `C(p)` of a member that estimator C refused (`too_noisy` or `no_fit`)
+/// and that passed the task's complexity gate (decision D46): equal to
+/// `class_cost(GrowthClass::NLog2N)`, so cleanly fitted `n log n` beats it
+/// and it beats `n²` (`5`).
+pub const GATE_FAST_COST: u32 = 4;
 
 /// `C(p)` of a member with a size that timed out inside the fit window. See
 /// the module docs for why it is 9.
@@ -75,6 +84,9 @@ pub enum Refusal {
 pub enum Growth {
     /// Estimator C named this class.
     Fitted(GrowthClass),
+    /// Estimator C refused the sweep (`too_noisy` or `no_fit`), and the
+    /// program passed the task's complexity gate (decision D46).
+    GateFast,
     /// A size inside estimator C's fit window timed out.
     TimedOut,
     /// Estimator C named no class.
@@ -91,6 +103,9 @@ pub enum Growth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unfitted {
+    /// Estimator C refused the sweep, and the program passed the task's gate
+    /// (decision D46).
+    GateFast,
     /// A size inside the fit window timed out.
     TimedOut,
     /// Estimator C named no class.
@@ -102,6 +117,7 @@ pub enum Unfitted {
 impl fmt::Display for Unfitted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Unfitted::GateFast => "passed the task's gate after estimator C refused",
             Unfitted::TimedOut => "timed out inside the fit window",
             Unfitted::Refused(Refusal::TooNoisy) => "refused by estimator C: too noisy",
             Unfitted::Refused(Refusal::NoFit) => "refused by estimator C: no fit",
@@ -148,6 +164,7 @@ pub fn member_costs(members: &[Member]) -> Vec<Option<MemberCost>> {
         .iter()
         .filter_map(|m| match m.growth {
             Growth::Fitted(class) => Some(class_cost(class) + 1),
+            Growth::GateFast => Some(GATE_FAST_COST + 1),
             _ => None,
         })
         .max()
@@ -158,6 +175,7 @@ pub fn member_costs(members: &[Member]) -> Vec<Option<MemberCost>> {
             let (c, unfitted) = match m.growth {
                 Growth::Incorrect => return None,
                 Growth::Fitted(class) => (class_cost(class), None),
+                Growth::GateFast => (GATE_FAST_COST, Some(Unfitted::GateFast)),
                 Growth::TimedOut => (TIMEOUT_COST, Some(Unfitted::TimedOut)),
                 Growth::Refused(r) => (refusal, Some(Unfitted::Refused(r))),
                 Growth::NotMeasured => (refusal, Some(Unfitted::NotMeasured)),

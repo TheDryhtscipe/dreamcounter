@@ -501,3 +501,45 @@ fn improves_checks_exact_gaps_including_at_max_lambda() {
     assert!(improves(10_000, 3, 9_499, 4, mid));
     assert!(!improves(10_000, 3, 9_500, 4, mid));
 }
+
+#[test]
+fn gate_fast_ranks_at_n_log2_n_and_beats_quadratic_and_refusals() {
+    assert_eq!(GATE_FAST_COST, class_cost(GrowthClass::NLog2N));
+    assert_eq!(
+        serde_json::to_string(&Unfitted::GateFast).unwrap(),
+        r#""gate_fast""#
+    );
+
+    // Against Quadratic and TooNoisy: GateFast (4) beats Quadratic (5) and TooNoisy (6).
+    let mixed = [
+        fitted(100, GrowthClass::Quadratic),
+        member(50_000, Growth::GateFast),
+        too_noisy(10),
+    ];
+    let costs = member_costs(&mixed);
+    assert_eq!(costs[0].unwrap().c, 5);
+    assert_eq!(costs[1].unwrap().c, GATE_FAST_COST);
+    assert_eq!(costs[1].unwrap().unfitted, Some(Unfitted::GateFast));
+    assert_eq!(costs[2].unwrap().c, 6);
+    assert_eq!(select(&mixed, MAX_LAMBDA).unwrap().unwrap().index, 1);
+
+    // Against NLogN: cleanly fitted NLogN (3) still beats GateFast (4).
+    let with_nlogn = [
+        member(10, Growth::GateFast),
+        fitted(50_000, GrowthClass::NLogN),
+    ];
+    assert_eq!(select(&with_nlogn, MAX_LAMBDA).unwrap().unwrap().index, 1);
+
+    // When GateFast is the only non-refusal member, non-gate refusals get GATE_FAST_COST + 1.
+    let gate_and_refusal = [too_noisy(10), member(50_000, Growth::GateFast)];
+    let gcosts = member_costs(&gate_and_refusal);
+    assert_eq!(gcosts[0].unwrap().c, GATE_FAST_COST + 1);
+    assert_eq!(gcosts[1].unwrap().c, GATE_FAST_COST);
+    assert_eq!(
+        select(&gate_and_refusal, MAX_LAMBDA)
+            .unwrap()
+            .unwrap()
+            .index,
+        1
+    );
+}

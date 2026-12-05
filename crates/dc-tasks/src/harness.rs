@@ -537,12 +537,36 @@ pub fn check_gate<F: TaskFamily + ?Sized>(
     passed: &ExamplesPassed,
     config: &HarnessConfig,
 ) -> Result<Option<u64>, CheckFailure> {
+    match check_gate_until(family, arena, passed, config, &mut || false)? {
+        Some(steps) => Ok(steps),
+        None => unreachable!("stop closure never returns true"),
+    }
+}
+
+/// Like [`check_gate`], but calls `stop` before each gate input. Returns
+/// `Ok(None)` if `stop` returns `true` before the gate finishes, `Ok(Some(None))`
+/// if `family` has no gate, and `Ok(Some(Some(max_steps)))` if every gate input
+/// passes.
+///
+/// # Errors
+///
+/// Returns [`CheckFailure::Gate`] on the first gate input that fails.
+pub fn check_gate_until<F: TaskFamily + ?Sized>(
+    family: &F,
+    arena: &Arena,
+    passed: &ExamplesPassed,
+    config: &HarnessConfig,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Option<Option<u64>>, CheckFailure> {
     let Some(gate) = family.gate() else {
-        return Ok(None);
+        return Ok(Some(None));
     };
     let fuel = gate.fuel.min(config.max_gate_fuel);
     let mut most = 0;
     for (index, e) in gate.inputs.iter().enumerate() {
+        if stop() {
+            return Ok(None);
+        }
         let steps = run_on(
             arena,
             passed.program(),
@@ -553,7 +577,7 @@ pub fn check_gate<F: TaskFamily + ?Sized>(
         .map_err(|failure| CheckFailure::Gate { index, failure })?;
         most = most.max(steps);
     }
-    Ok(Some(most))
+    Ok(Some(Some(most)))
 }
 
 /// Runs `program` on seeds `0..config.seeds` at each of `sizes` with

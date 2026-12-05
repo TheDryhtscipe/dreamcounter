@@ -488,6 +488,13 @@ pub enum FailureKind {
 pub enum CostVerdict {
     /// C names this class.
     Class(CostClass),
+    /// Estimator C refused the sweep (`too_noisy` or `no_fit`), and the
+    /// program passed the task's complexity gate (`check_gate`, decision D46).
+    /// `best` has the smallest misfit under estimator C.
+    GateFast {
+        /// The class with the smallest misfit under estimator C.
+        best: CostClass,
+    },
     /// The medians are too noisy to name a class. `best` has the smallest
     /// misfit.
     TooNoisy {

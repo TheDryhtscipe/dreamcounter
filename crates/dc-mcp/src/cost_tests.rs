@@ -689,3 +689,103 @@ let solve xs ys =
         10 * sorted_plan.sizes()[0].reference_steps.unwrap()
     );
 }
+
+#[test]
+fn fixed_array_dominance_segtree_beats_quadratic_via_gate_fallback() {
+    use crate::state::Check;
+    use dc_driver::objective::{member_costs, Member};
+    use dc_tasks::families::dominance;
+
+    // A genuine O(n log n) coordinate-compressed iterative segment tree for
+    // dominance/pairs-2d (from seed-6100) whose fixed 16384-leaf setup hits
+    // D41's three-term limit in estimator C and therefore relies on the D46
+    // check_gate fallback.
+    let fast_src = r#"
+let merge a b = unfold (fun st -> let (p, q) = st in match p with [] -> (match q with [] -> None | y :: yt -> Some (y, ([], yt))) | x :: xt -> (match q with [] -> Some (x, (xt, [])) | y :: yt -> if fst y < fst x then Some (y, (p, yt)) else Some (x, (xt, q)))) (a, b)
+let pass l = unfold (fun s -> match s with [] -> None | a :: t -> (match t with [] -> Some (a, []) | b :: t2 -> Some (merge a b, t2))) l
+let sort xs = let r = loop 15 (map (fun x -> [x]) xs) (fun i z -> pass z) in (match r with [] -> [] | h :: _ -> h)
+let nn = 16384
+let insert t r = let (p, a) = loop 15 (nn + r, t) (fun i st -> let (p, a) = st in if p >= 1 then (p / 2, array_set a p (array_get a p + 1)) else (p, a)) in a
+let query t rk = let (l, r, s) = loop 16 (nn, nn + rk, 0) (fun i st -> let (l, r, s) = st in if l < r then (l / 2, r / 2, (if r mod 2 = 1 then s + array_get t (r - 1) else s)) else (l, r, s)) in s
+let solve xs ys =
+  let s1 = sort (zip ys xs) in
+  let (pv, rk, acc) = foldl (fun st e -> let (pv, rk, acc) = st in let y = fst e in let x = snd e in let rk2 = if y == pv then rk else rk + 1 in (y, rk2, (x, rk2) :: acc)) (2000000000, 0, []) s1 in
+  let s2 = sort acc in
+  let t0 = array_tabulate (2 * nn) (fun i -> 0) in
+  let (t, pend, px, tot) = foldl (fun st e -> let (t, pend, px, tot) = st in let x = fst e in let r = snd e in
+    let (t2, pend2) = if x == px then (t, pend) else (foldl (fun a q -> insert a q) t pend, []) in
+    (t2, r :: pend2, x, tot + query t2 r)) (t0, [], 2000000000, 0) s2 in
+  tot
+"#;
+    let naive_src = format!(
+        "{}\nlet solve xs ys = pairs_2d_naive xs ys\n",
+        dominance::SOURCE
+    );
+
+    let mut v = Verifier::new(&[], dc_tasks::harness::DEFAULT_MAX_MEMORY).unwrap();
+    let family = task("dominance/pairs-2d").expect("dominance/pairs-2d exists");
+    let Check::Passed {
+        program: fast_prog, ..
+    } = v.check_with_gate(&*family, fast_src, true)
+    else {
+        panic!("fast dominance/pairs-2d program did not pass examples");
+    };
+    let Check::Passed {
+        program: naive_prog,
+        ..
+    } = v.check_with_gate(&*family, &naive_src, true)
+    else {
+        panic!("naive dominance/pairs-2d program did not pass examples");
+    };
+
+    let fast_cost = measure_program(&v, "dominance/pairs-2d", &fast_prog, &mut || false, "");
+    let naive_cost = measure_program(&v, "dominance/pairs-2d", &naive_prog, &mut || false, "");
+
+    assert_eq!(
+        verdict(&naive_cost),
+        &CostVerdict::Class(CostClass::Quadratic),
+        "naive dominance/pairs-2d cost: {naive_cost:?}"
+    );
+    let costs = member_costs(&[
+        Member {
+            dl: 100,
+            growth: growth(Some(&fast_cost)),
+        },
+        Member {
+            dl: 100,
+            growth: growth(Some(&naive_cost)),
+        },
+    ]);
+    let fast_c = costs[0].expect("fast is correct").c;
+    let naive_c = costs[1].expect("naive is correct").c;
+    assert!(
+        matches!(verdict(&fast_cost), CostVerdict::GateFast { .. }),
+        "expected GateFast verdict, got {:?}",
+        verdict(&fast_cost)
+    );
+    assert_eq!(fast_c, dc_driver::objective::GATE_FAST_COST);
+    assert!(
+        fast_c < naive_c,
+        "gate-passing dominance segtree ({fast_c}, verdict {:?}) must beat naive ({naive_c})",
+        verdict(&fast_cost)
+    );
+    assert_eq!(
+        growth(Some(&fast_cost)),
+        dc_driver::objective::Growth::GateFast
+    );
+}
+
+#[test]
+fn gate_fast_verdict_roundtrips_json_and_maps_to_growth_gate_fast() {
+    let v = CostVerdict::GateFast {
+        best: CostClass::Linear,
+    };
+    let s = serde_json::to_string(&v).unwrap();
+    assert_eq!(s, r#"{"gate_fast":{"best":"n"}}"#);
+    assert_eq!(serde_json::from_str::<CostVerdict>(&s).unwrap(), v);
+    let pc = ProgramCost::Measured {
+        sizes: Vec::new(),
+        verdict: v,
+    };
+    assert_eq!(growth(Some(&pc)), dc_driver::objective::Growth::GateFast);
+}
