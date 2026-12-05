@@ -237,6 +237,12 @@ impl GrowthResult {
             _ => None,
         }
     }
+
+    /// Whether the program passed the task's complexity gate after estimator C
+    /// refused its sweep (decision D46).
+    pub fn is_gate_fast(&self) -> bool {
+        matches!(self, GrowthResult::Verdict(CostVerdict::GateFast { .. }))
+    }
 }
 
 /// A dc-propose launch summary.

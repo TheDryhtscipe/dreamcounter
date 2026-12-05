@@ -500,9 +500,10 @@ fn unused_parameter(arena: &Arena, mut term: TermId, arity: u32) -> Option<u32> 
 fn merge_identical_expansion_growth(existing: Growth, candidate: Growth) -> Growth {
     match (existing, candidate) {
         (Growth::Incorrect, _) => Growth::Incorrect,
-        (Growth::Fitted(_) | Growth::TimedOut, Growth::NotMeasured | Growth::Refused(_)) => {
-            existing
-        }
+        (
+            Growth::Fitted(_) | Growth::GateFast | Growth::TimedOut,
+            Growth::NotMeasured | Growth::Refused(_),
+        ) => existing,
         _ => candidate,
     }
 }

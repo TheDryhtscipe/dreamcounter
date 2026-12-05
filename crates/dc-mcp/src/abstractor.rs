@@ -1183,7 +1183,7 @@ fn reusable_cost_priority(cost: &ProgramCost) -> Option<u8> {
     match cost {
         ProgramCost::Incorrect { .. } => Some(3),
         ProgramCost::Measured { .. } => match cost::growth(Some(cost)) {
-            Growth::Fitted(_) | Growth::TimedOut => Some(2),
+            Growth::Fitted(_) | Growth::GateFast | Growth::TimedOut => Some(2),
             _ => Some(1),
         },
         ProgramCost::Refused { .. } | ProgramCost::NotMeasured { .. } => None,

@@ -1034,3 +1034,76 @@ fn the_known_mistake_rate_needs_records_that_count_the_mistake() {
     pass.metric = Metric::PassRate;
     analyse(&pass, dir.path()).unwrap();
 }
+
+#[test]
+fn gate_fast_verdict_counts_as_cheap_without_inflating_classed_or_worse_than_n() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate_fast = json!({"verdict": {"gate_fast": {"best": "n"}}});
+    let too_noisy = json!({"verdict": {"too_noisy": {"best": "n"}}});
+    let quad = json!({"verdict": {"class": "n^2"}});
+    let mut pairs = Vec::new();
+    for k in 1..=6u64 {
+        let seed = 6100 + k;
+        let rows: Vec<Row> = vec![
+            ("chains/count", 6, 6, 6, 6, 6),
+            ("chains/heaviest", 6, 6, 6, 6, 0),
+        ];
+        let its = vec![(0, rows.clone()), (1, rows.clone()), (2, rows)];
+        let t = format!("llm-{seed}");
+        let c = format!("stitch-{seed}");
+        let mut rt = run(&t, seed, true, its.clone());
+        rt.growth = Some(vec![
+            (0, "chains/count", vec![(6, quad.clone())]),
+            (0, "chains/heaviest", Vec::new()),
+            (
+                1,
+                "chains/count",
+                vec![(4, gate_fast.clone()), (2, quad.clone())],
+            ),
+            (1, "chains/heaviest", Vec::new()),
+            (
+                2,
+                "chains/count",
+                vec![(4, gate_fast.clone()), (2, too_noisy.clone())],
+            ),
+            (2, "chains/heaviest", Vec::new()),
+        ]);
+        let mut rc = run(&c, seed, true, its);
+        rc.growth = Some(vec![
+            (0, "chains/count", vec![(6, quad.clone())]),
+            (0, "chains/heaviest", Vec::new()),
+            (1, "chains/count", vec![(6, too_noisy.clone())]),
+            (1, "chains/heaviest", Vec::new()),
+            (2, "chains/count", vec![(6, quad.clone())]),
+            (2, "chains/heaviest", Vec::new()),
+        ]);
+        write(&dir.path().join(&t), &rt);
+        write(&dir.path().join(&c), &rc);
+        pairs.push((seed, t, c));
+    }
+    let refs: Vec<(u64, &str, &str)> = pairs
+        .iter()
+        .map(|(s, t, c)| (*s, t.as_str(), c.as_str()))
+        .collect();
+    let mut s = spec(Metric::CheapRate, &refs);
+    s.arm_settings = Vec::new();
+    s.arm_values = ArmValues::default();
+    s.smallest_effect = 0.05;
+    let report = analyse(&s, dir.path()).unwrap();
+    let test_mean = report.primary.metric.test_mean.unwrap();
+    let ctrl_mean = report.primary.metric.control_mean.unwrap();
+    assert!((test_mean - 8.0 / 24.0).abs() < 1e-12, "{test_mean}");
+    assert_eq!(ctrl_mean, 0.0);
+    assert_eq!(report.primary.call, Call::Positive);
+    // GateFast counts as cheap, without inflating classed or worse_than_n.
+    let llm_run = report.runs.iter().find(|r| r.run == "llm-6101").unwrap();
+    let it1 = llm_run
+        .iterations
+        .iter()
+        .find(|i| i.iteration == 1)
+        .unwrap();
+    let c1 = &it1.tasks["chains/count"];
+    assert_eq!(c1.cheap, Some(4));
+    assert_eq!(c1.classed, Some(2));
+    assert_eq!(c1.worse_than_n, Some(2));
+}
