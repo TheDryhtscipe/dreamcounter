@@ -74,7 +74,6 @@ use std::time::{Duration, Instant};
 use dc_core::Arena;
 use dc_driver::objective::{class_cost, Growth, Refusal, GATE_FAST_COST};
 use dc_surface::prelude::{Prelude, PreludeMode};
-use dc_tasks::families::development;
 use dc_tasks::growth::{median_steps, ClassSelect, ClassVerdict, GrowthClass};
 use dc_tasks::harness::{
     check_examples, check_gate_until, run_sweep_until, FuelPlan, HarnessConfig, RunFailure,
@@ -125,7 +124,8 @@ pub const CANCELLED: &str = "the call was cancelled while frontiers were measure
 ///
 /// # Errors
 ///
-/// The task is not a development task, has no reference over the whole
+/// The task is not in the process's task source ([`crate::tasks`]), has
+/// no reference over the whole
 /// sweep, or its reference fails; the text says which.
 pub fn fuel_plan(name: &str) -> Result<Arc<FuelPlan>, String> {
     type Plans = Mutex<BTreeMap<String, Arc<FuelPlan>>>;
@@ -145,10 +145,8 @@ pub fn fuel_plan(name: &str) -> Result<Arc<FuelPlan>, String> {
 fn make_plan(name: &str) -> Result<FuelPlan, String> {
     #[cfg(test)]
     PLANS_TRIED.with(|p| p.set(p.get() + 1));
-    let variant = development()
-        .into_iter()
-        .find(|v| v.family.name() == name)
-        .ok_or_else(|| format!("there is no development task {name:?}"))?;
+    let variant =
+        crate::tasks::variant(name).ok_or_else(|| format!("there is no task {name:?}"))?;
     let reference = variant
         .references
         .iter()
@@ -215,7 +213,7 @@ fn measure_unguarded(
 ) -> ProgramCost {
     let refused = |reason: String| ProgramCost::Refused { reason };
     let Some(family) = task(task_name) else {
-        return refused(format!("there is no development task {task_name:?}"));
+        return refused(format!("there is no task {task_name:?}"));
     };
     let plan = match fuel_plan(task_name) {
         Ok(plan) => plan,

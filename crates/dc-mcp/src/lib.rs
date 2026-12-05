@@ -19,6 +19,10 @@
 //! * [`iterate`]: ending an iteration with the step of `dc_driver`.
 //! * [`cost`]: measuring what frontier programs cost on their task's sweep.
 //! * [`diversity`]: how varied each task's passed programs are.
+//! * [`tasks`]: the tasks the process serves. `dc-mcp` serves the
+//!   development corpus.
+//! * [`cli`]: the command line of `dc-mcp`, which another binary runs with
+//!   its own task source (decision D47).
 //! * `blocking`: the threads that run checks and tool calls, which give
 //!   back the memory a large evaluation freed.
 //!
@@ -44,6 +48,7 @@
 pub mod abstractor;
 mod arguments;
 mod blocking;
+pub mod cli;
 pub mod cost;
 pub mod diversity;
 pub mod iterate;
@@ -55,4 +60,5 @@ pub mod seed;
 pub mod server;
 pub mod state;
 pub mod store;
+pub mod tasks;
 pub mod verify;

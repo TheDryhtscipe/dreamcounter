@@ -322,7 +322,7 @@ fn a_task_with_no_fuel_plan_refuses_its_programs_without_measuring_them() {
     );
     for m in &out["no/such"] {
         assert!(
-            matches!(&m.cost, Some(ProgramCost::Refused { reason }) if reason.contains("no development task")),
+            matches!(&m.cost, Some(ProgramCost::Refused { reason }) if reason.contains("there is no task")),
             "{m:?}"
         );
     }

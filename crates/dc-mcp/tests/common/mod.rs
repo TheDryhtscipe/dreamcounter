@@ -2,6 +2,8 @@
 //! them.
 #![allow(dead_code)]
 
+pub mod client;
+
 use std::collections::HashSet;
 
 use dc_core::Prim;
