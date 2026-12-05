@@ -44,9 +44,10 @@ use crate::proposer::{
     submit, Clock, NextBatch, Receipt, Refused, MAX_CHECK_WORKERS,
 };
 use crate::state::{
-    Arm, Event, FrontierMember, LibraryUptake, LlmAbstractionSettings, LogKind, LogRecord,
-    RunConfig, RunId, RunState, StitchSettings, SubmittedAbstraction, SubmittedRefactoring,
-    DEFAULT_MAX_UNCHECKED_PER_BATCH, MAX_EVALUATION_MEMORY, MIN_STITCH_MEMORY_BYTES,
+    Arm, Event, FrontierMember, LibraryEntry, LibraryUptake, LlmAbstractionSettings, LogKind,
+    LogRecord, RunConfig, RunId, RunState, StitchSettings, SubmittedAbstraction,
+    SubmittedRefactoring, DEFAULT_MAX_UNCHECKED_PER_BATCH, MAX_EVALUATION_MEMORY,
+    MIN_STITCH_MEMORY_BYTES,
 };
 use crate::store::{Refusals, Store, StoreError};
 use crate::verify::{shipped_prelude, VerifierCache};
@@ -208,6 +209,164 @@ pub struct CreateRun {
     /// taken from `compared_with`, so two compared runs may differ in it.
     /// If absent, off.
     pub llm_abstractions: Option<LlmAbstractionSettings>,
+    /// The run whose library becomes this run's library from the start,
+    /// frozen (decision D47): every entry with the name and doc that run
+    /// gave it, as it stands after the iterations the run has ended. The
+    /// two runs' preludes must match, and the run's abstraction rounds and
+    /// naming jobs must be done. Needs library_learning off, so the library
+    /// never changes. If absent, the run starts with no library.
+    pub frozen_library_from: Option<FrozenLibraryFrom>,
+}
+
+/// Where `dc_create_run` copies a frozen library from.
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenLibraryFrom {
+    /// The absolute path of the state directory that holds the run. If
+    /// absent, this server's.
+    pub state_dir: Option<String>,
+    /// The run's id.
+    pub run: String,
+    /// How many iterations the run must have ended, such as the number a
+    /// pre-registered design trains for. If absent, any number.
+    pub iterations_ended: Option<u64>,
+}
+
+/// The library of the run `from` names, with where it came from in words.
+/// The run must exist, share this server's prelude, and have every entry
+/// named.
+fn frozen_library(
+    store: &Store,
+    from: &FrozenLibraryFrom,
+) -> Result<(Vec<LibraryEntry>, String), String> {
+    let bad = |why: String| format!("frozen_library_from: {why}");
+    let other;
+    let (source, dir) = match &from.state_dir {
+        None => (store, store.root().to_owned()),
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(bad(format!(
+                    "state_dir {} is not an absolute path",
+                    dir.display()
+                )));
+            }
+            // Opening a store makes its directory; a mistyped one is refused.
+            if !dir.is_dir() {
+                return Err(bad(format!("{} is not a directory", dir.display())));
+            }
+            other = Store::open(&dir).map_err(|e| bad(e.to_string()))?;
+            (&other, dir)
+        }
+    };
+    let run = RunId::new(&from.run).map_err(|e| bad(e.to_string()))?;
+    let source = source
+        .read(&run, |s| FrozenSource {
+            prelude: s.config().prelude,
+            iteration: s.iteration(),
+            abstractions_pending: s.abstractions_pending()
+                + u64::from(s.pending_abstraction_check().is_some()),
+            // A run without autodoc never names its entries.
+            unnamed: if s.config().autodoc {
+                (0..s.library().len() as u64).find(|&i| !s.is_named(i))
+            } else {
+                None
+            },
+            library: s.library().to_vec(),
+        })
+        .map_err(|e| bad(e.to_string()))?;
+    let shown = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let iteration = source.iteration;
+    if let Some(wanted) = from.iterations_ended {
+        if wanted != iteration {
+            return Err(bad(format!(
+                "run {} has ended {iteration} iterations, not {wanted}",
+                from.run
+            )));
+        }
+    }
+    let library = check_frozen(&from.run, source, shipped_prelude()).map_err(bad)?;
+    let digest = library_digest(&library);
+    Ok((
+        library.clone(),
+        format!(
+            "run {} in {}, after {iteration} iterations ended: {} entries, sha256 {digest}",
+            from.run,
+            shown.display(),
+            library.len()
+        ),
+    ))
+}
+
+/// What [`frozen_library`] reads of the run it copies.
+struct FrozenSource {
+    /// Its prelude's fingerprint.
+    prelude: u64,
+    /// Its current iteration: the number of iterations that ended.
+    iteration: u64,
+    /// Its abstraction work not yet done: rounds still to run, and a
+    /// submission waiting for its check. Either can add entries.
+    abstractions_pending: u64,
+    /// Its first library entry whose naming job is not done, if any. An
+    /// entry whose naming was done may still have no name or doc, if the
+    /// name a proposer gave was refused; it stays so in the trained run.
+    unnamed: Option<u64>,
+    /// Its library.
+    library: Vec<LibraryEntry>,
+}
+
+/// The SHA-256 of `library`'s entries (arity, term, name and doc), in hex,
+/// so that a record can say exactly which library a run froze.
+fn library_digest(library: &[LibraryEntry]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for e in library {
+        let text = serde_json::to_string(&(e.arity, &e.term, &e.name, &e.doc)).unwrap_or_default();
+        hash.update(text.as_bytes());
+        hash.update(b"\n");
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The library of `source`, the run `run`, if it can be frozen under the
+/// prelude whose fingerprint is `shipped`: the preludes match, it has no
+/// abstraction work pending, and every entry's naming job is done. An
+/// iteration's end commits its entries with the iteration's count, so the
+/// library read with the count is the library after that many iterations,
+/// whatever the run's current iteration holds.
+fn check_frozen(
+    run: &str,
+    source: FrozenSource,
+    shipped: u64,
+) -> Result<Vec<LibraryEntry>, String> {
+    let FrozenSource {
+        prelude,
+        iteration: _,
+        abstractions_pending,
+        unnamed,
+        library,
+    } = source;
+    if prelude != shipped {
+        return Err(format!(
+            "run {run} was made with another prelude (fingerprint {prelude:#x}; this \
+             server's is {shipped:#x}), so its library would not mean the same"
+        ));
+    }
+    if abstractions_pending > 0 {
+        return Err(format!(
+            "run {run} still has LLM abstraction work pending, which may add entries; \
+             finish its abstraction rounds first"
+        ));
+    }
+    if library.is_empty() {
+        return Err(format!("run {run} has no library"));
+    }
+    if let Some(k) = unnamed {
+        return Err(format!(
+            "entry {k} of run {run}'s library has no name yet; finish its naming jobs first"
+        ));
+    }
+    Ok(library)
 }
 
 /// One entry of `dc_create_run`'s seed_entries.
@@ -346,6 +505,10 @@ pub struct RunStatus {
     /// The names of the run's seed entries, in order (decision D36). They
     /// are in the library from the end of iteration 0.
     pub seed_entries: Vec<String>,
+    /// Where the run's frozen library was copied from, if it has one
+    /// (decision D47).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen_library_from: Option<String>,
     /// Whether each payload asks the proposer to prefer lower asymptotic
     /// time complexity on large inputs (decision D39).
     pub prefer_efficient: bool,
@@ -439,6 +602,7 @@ impl RunStatus {
                 .iter()
                 .filter_map(|e| e.name.clone())
                 .collect(),
+            frozen_library_from: config.frozen_library_from.clone(),
             prefer_efficient: config.prefer_efficient,
             prior_pool: config.prior_pool.clone(),
             prefer_efficient_it0_slots: config.prefer_efficient_it0_slots,
@@ -987,8 +1151,12 @@ pub struct LibraryItem {
     /// What it does, in one line, as a proposer wrote it, if any.
     pub doc: Option<String>,
     /// The iteration whose end added it. Programs can call it from the next
-    /// iteration on.
+    /// iteration on. 0 for an entry of a frozen library.
     pub iteration_added: u64,
+    /// Whether it is an entry of the run's frozen library (decision D47),
+    /// there from the start of iteration 0.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub frozen: bool,
 }
 
 impl LibraryReport {
@@ -1010,13 +1178,15 @@ impl LibraryReport {
             .zip(0u64..)
             .filter_map(|(entry, index)| {
                 let added = state.added_in(index)?;
-                (added < iteration).then(|| LibraryItem {
+                let frozen = state.is_frozen(index);
+                (frozen || added < iteration).then(|| LibraryItem {
                     index,
                     arity: entry.arity,
                     term: entry.term.clone(),
                     name: entry.name.clone(),
                     doc: entry.doc.clone(),
                     iteration_added: added,
+                    frozen,
                 })
             })
             .collect();
@@ -1247,8 +1417,9 @@ impl DcServer {
     /// Makes a run.
     #[tool(
         name = "dc_create_run",
-        description = "Create a DreamCounter run at iteration 0, with an empty library and an \
-                       empty frontier for each task. Fails if a run of that id exists, or if \
+        description = "Create a DreamCounter run at iteration 0, with an empty frontier for \
+                       each task and an empty library, or the frozen library of the run named \
+                       in frozen_library_from. Fails if a run of that id exists, or if \
                        the run named in compared_with has other settings that fix proposals. \
                        Returns the new run's status."
     )]
@@ -1324,6 +1495,13 @@ impl DcServer {
                 }
             }
         }
+        let frozen_from = arg.frozen_library_from;
+        if frozen_from.is_some() && library_learning {
+            return Err(
+                "frozen_library_from needs library_learning off: the run's library is frozen"
+                    .to_owned(),
+            );
+        }
         if arg.max_memory_mib == Some(0) {
             return Err("max_memory_mib must be at least 1".to_owned());
         }
@@ -1349,6 +1527,13 @@ impl DcServer {
                         .read(other, |s| (s.config().clone(), s.tasks().to_vec()))
                         .map_err(|e| format!("compared_with: {e}"))?,
                 ),
+            };
+            let (frozen_library, frozen_library_from) = match &frozen_from {
+                None => (Vec::new(), None),
+                Some(from) => {
+                    let (library, shown) = frozen_library(store, from)?;
+                    (library, Some(shown))
+                }
             };
             let known = known_tasks();
             let tasks = match arg.tasks {
@@ -1423,6 +1608,8 @@ impl DcServer {
                 refuse_bucketing,
                 lambda,
                 seed_entries,
+                frozen_library,
+                frozen_library_from,
                 prefer_efficient: arg
                     .prefer_efficient
                     .or(other.as_ref().map(|(c, _)| c.prefer_efficient))
@@ -2282,6 +2469,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frozen_library_needs_the_same_prelude_and_every_entry_named() {
+        let entry = |name: Option<&str>| LibraryEntry {
+            arity: 1,
+            term: "(lam $0)".to_owned(),
+            name: name.map(str::to_owned),
+            doc: Some("Does it.".to_owned()),
+        };
+        let library = vec![entry(Some("f")), entry(Some("g"))];
+        let quiet = |library: Vec<LibraryEntry>| FrozenSource {
+            prelude: 2,
+            iteration: 3,
+            abstractions_pending: 0,
+            unnamed: None,
+            library,
+        };
+        let refused = |source: FrozenSource| check_frozen("r1", source, 2).unwrap_err();
+        let other = refused(FrozenSource {
+            prelude: 1,
+            ..quiet(library.clone())
+        });
+        assert!(other.contains("another prelude"), "{other}");
+        let pending = refused(FrozenSource {
+            abstractions_pending: 1,
+            ..quiet(library.clone())
+        });
+        assert!(pending.contains("abstraction"), "{pending}");
+        let unnamed = refused(FrozenSource {
+            unnamed: Some(1),
+            ..quiet(library.clone())
+        });
+        assert!(unnamed.contains("entry 1"), "{unnamed}");
+        let empty = refused(quiet(Vec::new()));
+        assert!(empty.contains("no library"), "{empty}");
+        assert_eq!(
+            check_frozen("r1", quiet(library.clone()), 2),
+            Ok(library.clone())
+        );
+        // An entry whose naming was done but refused keeps no name.
+        let refused_name = vec![entry(Some("f")), entry(None)];
+        assert_eq!(
+            check_frozen("r1", quiet(refused_name.clone()), 2),
+            Ok(refused_name)
+        );
+        // The digest changes with any entry's doc.
+        let mut redoc = library.clone();
+        redoc[1].doc = Some("Does it again.".to_owned());
+        assert_ne!(library_digest(&library), library_digest(&redoc));
+    }
+
+    /// A run with autodoc off never names its entries; its library is
+    /// final all the same, and is copied without names.
+    #[test]
+    fn a_frozen_library_is_copied_from_a_run_without_autodoc() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let run = RunId::new("plain").unwrap();
+        let config = RunConfig {
+            prelude: shipped_prelude(),
+            autodoc: false,
+            library_learning: true,
+            ..crate::state::tests::config()
+        };
+        store
+            .create_run(&run, config, vec!["collapse/merge".into()])
+            .unwrap();
+        let entry = LibraryEntry {
+            arity: 1,
+            term: "(lam $0)".to_owned(),
+            name: None,
+            doc: None,
+        };
+        store
+            .commit(&run, |_| {
+                Ok::<_, StoreError>((
+                    (),
+                    vec![Event::LibraryExtended {
+                        entries: vec![entry.clone()],
+                    }],
+                ))
+            })
+            .unwrap();
+        let from = FrozenLibraryFrom {
+            state_dir: None,
+            run: "plain".to_owned(),
+            iterations_ended: None,
+        };
+        let (library, _) = frozen_library(&store, &from).unwrap();
+        assert_eq!(library, vec![entry]);
+    }
+
+    /// The run read from a store is checked against this server's prelude:
+    /// a run stored under another prelude is refused.
+    #[test]
+    fn a_frozen_library_is_refused_from_a_run_made_under_another_prelude() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let config = RunConfig {
+            prelude: shipped_prelude() ^ 1,
+            ..crate::state::tests::config()
+        };
+        store
+            .create_run(
+                &RunId::new("old").unwrap(),
+                config,
+                vec!["collapse/merge".into()],
+            )
+            .unwrap();
+        let from = FrozenLibraryFrom {
+            state_dir: None,
+            run: "old".to_owned(),
+            iterations_ended: None,
+        };
+        let refused = frozen_library(&store, &from).unwrap_err();
+        assert!(refused.contains("another prelude"), "{refused}");
+    }
+
+    #[test]
     fn work_signalled_while_the_checker_lets_go_is_not_lost() {
         let checker = Checker::default();
         checker.dirty.store(true, Ordering::SeqCst);
@@ -2458,6 +2762,8 @@ mod tests {
             refuse_bucketing: false,
             lambda: dc_driver::Lambda::ZERO,
             seed_entries: Vec::new(),
+            frozen_library: Vec::new(),
+            frozen_library_from: None,
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
@@ -2612,6 +2918,8 @@ mod tests {
                     refuse_bucketing: false,
                     lambda: dc_driver::Lambda::ZERO,
                     seed_entries: Vec::new(),
+                    frozen_library: Vec::new(),
+                    frozen_library_from: None,
                     prefer_efficient: false,
                     prior_pool: std::collections::BTreeMap::new(),
                     prefer_efficient_it0_slots: 0,
@@ -2708,6 +3016,8 @@ mod tests {
                         refuse_bucketing: false,
                         lambda: dc_driver::Lambda::ZERO,
                         seed_entries: Vec::new(),
+                        frozen_library: Vec::new(),
+                        frozen_library_from: None,
                         prefer_efficient: false,
                         prior_pool: std::collections::BTreeMap::new(),
                         prefer_efficient_it0_slots: 0,

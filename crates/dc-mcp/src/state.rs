@@ -173,6 +173,18 @@ pub struct RunConfig {
     /// has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seed_entries: Vec<LibraryEntry>,
+    /// The run's library from the start, which never changes (decision
+    /// D47): another run's library, each entry with its name and doc. In a
+    /// term here, `lib_k` is entry `k`. An entry may have no name or doc, as
+    /// in the run it came from. It needs library learning off, so nothing
+    /// joins it and no naming job is issued. A run made before the
+    /// setting has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_library: Vec<LibraryEntry>,
+    /// Where [`RunConfig::frozen_library`] was copied from: the run and its
+    /// state directory, in words. A run made before the setting has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_library_from: Option<String>,
     /// Whether each payload asks the proposer to prefer lower asymptotic
     /// time complexity on large inputs (decision D39). A run made before
     /// the setting has it off.
@@ -1177,6 +1189,8 @@ pub enum Rejected {
     /// A seed entry of the settings, or a `LibrarySeeded` event, is wrong,
     /// in words.
     Seed(String),
+    /// The settings' frozen library is wrong, in words (decision D47).
+    Frozen(String),
     /// The run's `prior_pool` setting is invalid, in words (decision D39).
     PriorPool(String),
     /// The run's `prefer_efficient_it0_slots` setting is invalid, in words
@@ -1277,7 +1291,7 @@ impl fmt::Display for Rejected {
                 "{name} needs library learning: a run that does not learn a library has no \
                  library to change"
             ),
-            Rejected::Seed(why) => f.write_str(why),
+            Rejected::Seed(why) | Rejected::Frozen(why) => f.write_str(why),
             Rejected::PriorPool(why) => f.write_str(why),
             Rejected::EfficiencySlots(why) => f.write_str(why),
             Rejected::Naming(why) => f.write_str(why),
@@ -1652,6 +1666,14 @@ impl RunState {
             }
         }
         check_seed_forms(&config.seed_entries, 0, &[])?;
+        if !config.frozen_library.is_empty() && config.library_learning {
+            return Err(Rejected::Frozen(
+                "a frozen library needs library_learning off".to_owned(),
+            ));
+        }
+        let library = config.frozen_library.clone();
+        let named = vec![true; library.len()];
+        let added = vec![0; library.len()];
         let mut frontiers = BTreeMap::new();
         for task in &tasks {
             if frontiers.insert(task.clone(), Vec::new()).is_some() {
@@ -1710,7 +1732,7 @@ impl RunState {
         Ok(RunState {
             config,
             tasks,
-            library: Vec::new(),
+            library,
             frontiers,
             kept: ByIteration::default(),
             iteration: 0,
@@ -1724,9 +1746,9 @@ impl RunState {
             model_counts: ByIteration::default(),
             verified: Vec::new(),
             naming_jobs: Vec::new(),
-            named: Vec::new(),
+            named,
             seeded: false,
-            added: Vec::new(),
+            added,
             uptake: ByIteration::default(),
             received: BTreeMap::new(),
             issued_now: BTreeMap::new(),
@@ -2659,6 +2681,12 @@ impl RunState {
         &self.library
     }
 
+    /// Whether library entry `entry` is an entry of the run's frozen library
+    /// ([`RunConfig::frozen_library`]), which is there from the start.
+    pub fn is_frozen(&self, entry: u64) -> bool {
+        usize::try_from(entry).is_ok_and(|i| i < self.config.frozen_library.len())
+    }
+
     /// The iteration whose end added library entry `entry`, or `None` if
     /// the library has no such entry. Programs can call it from the next
     /// iteration on.
@@ -2840,10 +2868,10 @@ impl RunState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn config() -> RunConfig {
+    pub(crate) fn config() -> RunConfig {
         RunConfig {
             max_memory: dc_tasks::harness::DEFAULT_MAX_MEMORY,
             autodoc: false,
@@ -2863,12 +2891,63 @@ mod tests {
             refuse_bucketing: false,
             lambda: dc_driver::Lambda::ZERO,
             seed_entries: Vec::new(),
+            frozen_library: Vec::new(),
+            frozen_library_from: None,
             prefer_efficient: false,
             prior_pool: std::collections::BTreeMap::new(),
             prefer_efficient_it0_slots: 0,
             skip_gate: false,
             llm_abstractions: None,
         }
+    }
+
+    /// A frozen library is the run's library from the start, named and
+    /// never extended; it needs library learning off (decision D47).
+    #[test]
+    fn a_frozen_library_is_there_from_the_start_and_never_grows() {
+        let named = |k: u32| LibraryEntry {
+            name: Some(format!("f_{k}")),
+            doc: Some(format!("Entry {k}.")),
+            arity: 1,
+            term: "(lam $0)".into(),
+        };
+        let frozen = RunConfig {
+            library_learning: false,
+            frozen_library: vec![named(0), named(1)],
+            ..config()
+        };
+        let learning = RunConfig {
+            library_learning: true,
+            ..frozen.clone()
+        };
+        assert!(matches!(
+            RunState::create(learning, vec!["a".into()]),
+            Err(Rejected::Frozen(why)) if why.contains("library_learning")
+        ));
+        // An entry may have no name or doc, as when the trained run refused
+        // the name a proposer gave it; it is still named, so no job is
+        // issued for it.
+        let mut nameless = frozen.clone();
+        nameless.frozen_library[1].name = None;
+        nameless.frozen_library[1].doc = None;
+        let state = RunState::create(nameless, vec!["a".into()]).unwrap();
+        assert!(state.is_named(1));
+        let mut state = RunState::create(frozen.clone(), vec!["a".into()]).unwrap();
+        assert_eq!(state.library(), frozen.frozen_library.as_slice());
+        assert!(state.is_frozen(0) && state.is_frozen(1) && !state.is_frozen(2));
+        assert_eq!(state.added_in(1), Some(0));
+        let extra = LibraryEntry {
+            name: None,
+            doc: None,
+            ..named(2)
+        };
+        assert_eq!(
+            state.apply(&Event::LibraryExtended {
+                entries: vec![extra]
+            }),
+            Err(Rejected::NoLearning)
+        );
+        assert_eq!(state.library().len(), 2);
     }
 
     /// A run with library learning off (the LLM-only baseline, D24) cannot
