@@ -560,13 +560,11 @@ fn cut(check: Check) -> Check {
     }
 }
 
-/// The development task named `name`, or `None` (decision D14: the held-out
-/// family is never among them).
+/// The task named `name` in this process's task source ([`crate::tasks`]),
+/// or `None`. In `dc-mcp` that is the development corpus, which never has
+/// the held-out family (decision D14).
 pub fn task(name: &str) -> Option<Box<dyn TaskFamily>> {
-    dc_tasks::families::development()
-        .into_iter()
-        .map(|v| v.family)
-        .find(|f| f.name() == name)
+    crate::tasks::task(name)
 }
 
 #[cfg(test)]

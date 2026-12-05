@@ -63,8 +63,8 @@ pub struct CreateRun {
     pub seed: u64,
     /// How many proposals each task gets in one iteration. At least 1.
     pub proposals_per_task: u32,
-    /// The names of the run's tasks. If absent, every task of the development
-    /// corpus.
+    /// The names of the run's tasks. If absent, every task the server
+    /// serves.
     pub tasks: Option<Vec<String>>,
     /// The most programs one batch asks for: 1 to 32. If absent, 1: each
     /// program then comes from its own batch.
@@ -1044,13 +1044,11 @@ pub struct RunList {
     pub runs: Vec<String>,
 }
 
-/// The names of the tasks a run can have: the development corpus, in its
-/// order. The held-out family is not among them (decision D14).
+/// The names of the tasks a run can have: those of this process's task
+/// source ([`crate::tasks`]), in its order. In `dc-mcp` that is the
+/// development corpus, which never has the held-out family (decision D14).
 pub fn known_tasks() -> Vec<String> {
-    dc_tasks::families::development()
-        .iter()
-        .map(|variant| variant.family.name().to_owned())
-        .collect()
+    crate::tasks::names()
 }
 
 /// The MCP server for the runs of one [`Store`].
