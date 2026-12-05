@@ -192,8 +192,9 @@ pub struct Counts {
     /// Programs that gave the value of their task's known mistake. `None`
     /// if the records do not count them.
     pub known_mistake: Option<u64>,
-    /// Passed programs whose class has rank [`CHEAP_RANK`] or less. `None`
-    /// without growth in the records.
+    /// Passed programs whose class has rank [`CHEAP_RANK`] or less, or that
+    /// passed the task's complexity gate after estimator C refused (`gate_fast`,
+    /// decision D46). `None` without growth in the records.
     pub cheap: Option<u64>,
     /// Passed programs with a fitted class.
     pub classed: Option<u64>,
@@ -443,6 +444,8 @@ fn load(
                         if rank > class_rank(CostClass::Linear) {
                             worse += g.count;
                         }
+                    } else if growth.is_gate_fast() {
+                        cheap += g.count;
                     }
                 }
                 for (kind, found) in [
